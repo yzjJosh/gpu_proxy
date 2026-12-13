@@ -427,6 +427,10 @@ class TestNonStreamingReassembly:
                 "message": {"content": "hello world"},
                 "finish_reason": "stop",
             }],
+            "usage": {
+                "prompt_tokens": _MORE_PROMPT_TOKENS,
+                "completion_tokens": _PROMPT_TOKENS,
+            },
         }
 
         plugin.update_tps_and_publish()
@@ -458,6 +462,10 @@ class TestNonStreamingReassembly:
             "created": 0,
             "model": "",
             "choices": [{"text": " world!", "index": 0, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": _PROMPT_TOKENS,
+                "completion_tokens": _COMPLETION_TOKENS,
+            },
         }
 
     async def test_non_streaming_reassembles_tool_call_from_null_field_deltas(

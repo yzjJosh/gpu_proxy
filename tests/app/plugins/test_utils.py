@@ -50,8 +50,11 @@ class TestAssembleNonStreamingResponse:
 
         assert data["id"] == "abc"
         assert data["object"] == "chat.completion"
+        assert data["created"] == 1
+        assert data["model"] == "gpt-4"
         assert data["choices"][0]["message"]["content"] == "hello world"
         assert data["choices"][0]["finish_reason"] == "stop"
+        assert "usage" not in data
 
     @pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
     def test_reasoning_and_content_assembled(self, field: str) -> None:
@@ -244,6 +247,139 @@ class TestAssembleNonStreamingResponse:
         data = json.loads(result)
 
         assert data["choices"][0]["text"] == ""
+
+    def test_preserves_created_model_and_nested_usage(self) -> None:
+        """Created timestamp, model name, and full nested usage survive assembly."""
+        created_timestamp = 1700000123
+        expected_usage = {
+            "prompt_tokens": 120,
+            "completion_tokens": 45,
+            "total_tokens": 165,
+            "prompt_tokens_details": {"cached_tokens": 64},
+            "completion_tokens_details": {"reasoning_tokens": 18},
+        }
+        events = [
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": created_timestamp,
+                "model": "qwen3-coder",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "plan"}}],
+                "usage": None,
+            },
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": created_timestamp,
+                "model": "qwen3-coder",
+                "choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}],
+                "usage": None,
+            },
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": created_timestamp,
+                "model": "qwen3-coder",
+                "choices": [],
+                "usage": expected_usage,
+            },
+        ]
+
+        data = json.loads(assemble_non_streaming_response(events))
+
+        assert data["id"] == "chatcmpl-1"
+        assert data["object"] == "chat.completion"
+        assert data["created"] == created_timestamp
+        assert data["model"] == "qwen3-coder"
+        assert data["usage"] == expected_usage
+        assert data["choices"][0]["message"]["reasoning_content"] == "plan"
+        assert data["choices"][0]["message"]["content"] == "done"
+        assert data["choices"][0]["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize(
+        "trailing_event",
+        [
+            pytest.param({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}, id="absent"),
+            pytest.param({"choices": [], "usage": None}, id="null"),
+        ],
+    )
+    def test_omits_usage_when_absent_or_null(self, trailing_event: dict) -> None:
+        """Responses omit usage when upstream does not provide a usage object."""
+        created_timestamp = 1700000200
+        events = [
+            {
+                "id": "chatcmpl-2",
+                "object": "chat.completion.chunk",
+                "created": created_timestamp,
+                "model": "qwen3-coder",
+                "choices": [{"index": 0, "delta": {"content": "hi"}}],
+            },
+            trailing_event,
+        ]
+
+        data = json.loads(assemble_non_streaming_response(events))
+
+        assert data["created"] == created_timestamp
+        assert data["model"] == "qwen3-coder"
+        assert "usage" not in data
+
+    def test_uses_latest_valid_metadata_and_usage(self) -> None:
+        """Later non-empty metadata and usage win while blank or invalid trailing values are ignored."""
+        first_created = 1700000100
+        second_created = 1700000200
+        final_usage = {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        events = [
+            {
+                "id": "chatcmpl-first",
+                "created": first_created,
+                "model": "model-a",
+                "choices": [{"delta": {"content": "part1"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            },
+            {
+                "id": "chatcmpl-second",
+                "created": second_created,
+                "model": "model-b",
+                "choices": [{"delta": {"content": "part2"}, "finish_reason": "stop"}],
+            },
+            {
+                "created": True,
+                "model": "",
+                "choices": [],
+                "usage": final_usage,
+            },
+        ]
+
+        data = json.loads(assemble_non_streaming_response(events))
+
+        assert data["id"] == "chatcmpl-first"
+        assert data["created"] == second_created
+        assert data["model"] == "model-b"
+        assert data["usage"] == final_usage
+
+    def test_text_completion_preserves_created_model_and_usage(self) -> None:
+        """Legacy text completion assembly preserves created, model, and usage."""
+        created_timestamp = 1700000300
+        expected_usage = {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
+        events = [
+            {
+                "id": "cmpl-1",
+                "object": "text_completion.chunk",
+                "created": created_timestamp,
+                "model": "fim-model",
+                "choices": [{"text": "return 1", "finish_reason": "stop"}],
+            },
+            {"choices": [], "usage": expected_usage},
+        ]
+
+        data = json.loads(assemble_non_streaming_response(events, is_chat=False))
+
+        assert data["id"] == "cmpl-1"
+        assert data["object"] == "text_completion"
+        assert data["created"] == created_timestamp
+        assert data["model"] == "fim-model"
+        assert data["usage"] == expected_usage
+        assert data["choices"][0]["text"] == "return 1"
 
 
 class TestDecodeJsonObject:

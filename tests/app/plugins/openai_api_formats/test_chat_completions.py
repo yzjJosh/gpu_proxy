@@ -399,6 +399,12 @@ class TestChatCompletionsFormatOperations:
         _CHAT_API_FORMAT.enable_streaming(request_body)
         assert request_body == {"stream": True, "stream_options": {"other": 1, "include_usage": True}}
 
+    def test_enable_streaming_replaces_null_stream_options(self) -> None:
+        """Enabling streaming replaces a null stream_options value with a dict."""
+        request_body: dict = {"stream": False, "stream_options": None}
+        _CHAT_API_FORMAT.enable_streaming(request_body)
+        assert request_body == {"stream": True, "stream_options": {"include_usage": True}}
+
     def test_extract_generated_texts_returns_one_entry_per_choice(self) -> None:
         """Each choice yields its combined generated text."""
         stream_event = _build_chat_stream_chunk(
@@ -440,6 +446,38 @@ class TestChatCompletionsFormatOperations:
         response = json.loads(_CHAT_API_FORMAT.assemble_non_streaming_response(self._SAMPLE_CHAT_EVENTS))
         assert response["object"] == "chat.completion"
         assert response["choices"][0]["message"]["content"] == "thi"
+
+    def test_assemble_non_streaming_response_preserves_metadata_and_usage(self) -> None:
+        """Chat assembly preserves created, model, and nested token usage."""
+        created_timestamp = 1700000456
+        expected_usage = {
+            "prompt_tokens": _PROMPT_TOKENS,
+            "completion_tokens": _COMPLETION_TOKENS,
+            "total_tokens": _TOTAL_TOKENS,
+            "completion_tokens_details": {"reasoning_tokens": 9},
+        }
+        events = [
+            {
+                "id": "chatcmpl-9",
+                "object": "chat.completion.chunk",
+                "created": created_timestamp,
+                "model": "gpt-test",
+                "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+            },
+            {
+                "id": "chatcmpl-9",
+                "object": "chat.completion.chunk",
+                "created": created_timestamp,
+                "model": "gpt-test",
+                "choices": [],
+                "usage": expected_usage,
+            },
+        ]
+        response = json.loads(_CHAT_API_FORMAT.assemble_non_streaming_response(events))
+        assert response["id"] == "chatcmpl-9"
+        assert response["created"] == created_timestamp
+        assert response["model"] == "gpt-test"
+        assert response["usage"] == expected_usage
 
     def test_assemble_non_streaming_response_with_no_events_returns_none(self) -> None:
         """An empty event list returns None."""

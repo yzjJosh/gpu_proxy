@@ -293,7 +293,11 @@ class ChoicesBasedAPIFormat(OpenAIAPIFormat):
     @override
     def enable_streaming(self, request_body: dict) -> None:
         request_body["stream"] = True
-        request_body.setdefault("stream_options", {})["include_usage"] = True
+        stream_options = request_body.get("stream_options")
+        if not isinstance(stream_options, dict):
+            stream_options = {}
+            request_body["stream_options"] = stream_options
+        stream_options["include_usage"] = True
 
     @override
     def extract_generated_texts(self, stream_event: dict) -> list[str]:

@@ -371,6 +371,57 @@ _SPLIT_TOOL_CALL_OPENING = _build_tool_call_delta('{"tasks":', name="delegate_ta
 _SPLIT_TOOL_CALL_CLOSING = _build_tool_call_delta('["a"]}')
 
 
+def _build_chat_chunk_sse_event(
+    chat_id: str,
+    created: int,
+    choices: list[dict],
+    model: str = "qwen3-coder",
+    usage: Optional[dict] = None,
+    should_include_null_usage: bool = False,
+) -> bytes:
+    """Build one chat completion chunk SSE event with metadata and optional usage."""
+    payload: dict = {
+        "id": chat_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": choices,
+    }
+    if usage is not None or should_include_null_usage:
+        payload["usage"] = usage
+    return sse_event(payload)
+
+
+def _build_responses_completed_sse_event(
+    response_id: str,
+    created_at: int,
+    text: str,
+    usage: dict,
+    model: str = "qwen3-coder",
+) -> bytes:
+    """Build one response completed SSE event carrying text and token usage."""
+    return sse_event({
+        "type": "response.completed",
+        "response": {
+            "id": response_id,
+            "object": "response",
+            "created_at": created_at,
+            "model": model,
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_0",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }
+            ],
+            "usage": usage,
+        },
+    })
+
+
 def _loop_upstream() -> _Upstream:
     """An upstream whose first attempt loops and whose retry recovers."""
     return _Upstream(
@@ -740,6 +791,195 @@ class TestNonStreamingAssembly:
         result = json.loads(written)
         assert result["choices"][0]["message"]["content"] == "answer"
         assert result["choices"][0]["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize(
+        "request_body",
+        [
+            pytest.param(NON_STREAM_REQUEST, id="stream-false"),
+            pytest.param(NO_STREAM_FIELD_REQUEST, id="stream-omitted"),
+        ],
+    )
+    async def test_non_streaming_chat_preserves_model_created_and_usage(
+        self, request_body: bytes
+    ) -> None:
+        """Non-streaming chat requests ask upstream for usage and keep model, created, and nested usage."""
+        plugin = OpenAIGuardRail({})
+        client = _make_client_response()
+        created_timestamp = 1700001000
+        expected_usage = {
+            "prompt_tokens": 128,
+            "completion_tokens": 64,
+            "total_tokens": 192,
+            "prompt_tokens_details": {"cached_tokens": 32},
+            "completion_tokens_details": {"reasoning_tokens": 40},
+        }
+        upstream = _Upstream(
+            _build_chat_chunk_sse_event(
+                "chatcmpl-42",
+                created_timestamp,
+                [{"index": 0, "delta": {"reasoning_content": "step 1"}}],
+                should_include_null_usage=True,
+            )
+            + _build_chat_chunk_sse_event(
+                "chatcmpl-42",
+                created_timestamp,
+                [{"index": 0, "delta": {"content": "answer"}, "finish_reason": "stop"}],
+                should_include_null_usage=True,
+            )
+            + _build_chat_chunk_sse_event("chatcmpl-42", created_timestamp, [], usage=expected_usage)
+            + sse_done(),
+        )
+
+        written = await _drive(plugin, upstream.forward, client, request_body)
+        forwarded = _forwarded_body(upstream)
+        result = json.loads(written)
+
+        assert forwarded["stream"] is True
+        assert forwarded["stream_options"]["include_usage"] is True
+        assert client.headers["Content-Type"] == "application/json"
+        assert result["id"] == "chatcmpl-42"
+        assert result["object"] == "chat.completion"
+        assert result["created"] == created_timestamp
+        assert result["model"] == "qwen3-coder"
+        assert result["usage"] == expected_usage
+        assert result["choices"][0]["message"]["reasoning_content"] == "step 1"
+        assert result["choices"][0]["message"]["content"] == "answer"
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    async def test_non_streaming_chat_omits_usage_when_upstream_omits_it(self) -> None:
+        """Non-streaming chat responses omit usage when upstream never sends one."""
+        plugin = OpenAIGuardRail({})
+        client = _make_client_response()
+        created_timestamp = 1700001100
+        upstream = _Upstream(
+            _build_chat_chunk_sse_event(
+                "chatcmpl-43",
+                created_timestamp,
+                [{"index": 0, "delta": {"content": "answer"}, "finish_reason": "stop"}],
+                should_include_null_usage=True,
+            )
+            + sse_done(),
+        )
+
+        written = await _drive(plugin, upstream.forward, client, NON_STREAM_REQUEST)
+        result = json.loads(written)
+
+        assert result["id"] == "chatcmpl-43"
+        assert result["created"] == created_timestamp
+        assert result["model"] == "qwen3-coder"
+        assert result["choices"][0]["message"]["content"] == "answer"
+        assert "usage" not in result
+
+    async def test_non_streaming_chat_retry_preserves_model_created_and_usage(self) -> None:
+        """A retried non-streaming chat request keeps model, latest created, and final attempt usage."""
+        plugin = OpenAIGuardRail({"break_loops": True})
+        client = _make_client_response()
+        first_created = 1700001200
+        second_created = 1700001205
+        expected_usage = {
+            "prompt_tokens": 210,
+            "completion_tokens": 45,
+            "total_tokens": 255,
+            "completion_tokens_details": {"reasoning_tokens": 15},
+        }
+        loop_chunk = _build_chat_chunk_sse_event(
+            "chatcmpl-try1", first_created, [{"index": 0, "delta": {"content": LOOP_BLOCK}}]
+        )
+        attempt_two = (
+            _build_chat_chunk_sse_event(
+                "chatcmpl-try2",
+                second_created,
+                [{"index": 0, "delta": {"content": "recovered"}, "finish_reason": "stop"}],
+            )
+            + _build_chat_chunk_sse_event("chatcmpl-try2", second_created, [], usage=expected_usage)
+            + sse_done()
+        )
+        upstream = _Upstream(loop_chunk * 3, attempt_two)
+
+        written = await _drive(plugin, upstream.forward, client, NON_STREAM_REQUEST)
+        result = json.loads(written)
+
+        assert upstream.calls == 2
+        assert json.loads(upstream.bodies[0])["stream_options"]["include_usage"] is True
+        assert json.loads(upstream.bodies[1])["stream_options"]["include_usage"] is True
+        assert result["id"] == "chatcmpl-try1"
+        assert result["object"] == "chat.completion"
+        assert result["created"] == second_created
+        assert result["model"] == "qwen3-coder"
+        assert result["usage"] == expected_usage
+        assert result["choices"][0]["message"]["content"] == LOOP_BLOCK + "recovered"
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    async def test_non_streaming_responses_preserves_model_created_and_usage(self) -> None:
+        """Non-streaming Responses replies keep model, created_at, and nested usage."""
+        created_at = 1700002000
+        expected_usage = {
+            "input_tokens": 90,
+            "output_tokens": 35,
+            "total_tokens": 125,
+            "input_tokens_details": {"cached_tokens": 20},
+            "output_tokens_details": {"reasoning_tokens": 12},
+        }
+        stream = ResponsesStream("resp_single")
+        completed_event = _build_responses_completed_sse_event(
+            "resp_single", created_at, "hello", expected_usage
+        )
+        upstream = _Upstream(stream.start() + stream.content("hello") + completed_event)
+
+        written, client = await _drive_wire(
+            OpenAIGuardRail({}),
+            RESPONSES_WIRE,
+            upstream,
+            _first_turn(RESPONSES_WIRE, stream=False),
+        )
+        forwarded = _forwarded_body(upstream)
+        result = json.loads(written)
+
+        assert forwarded["stream"] is True
+        assert "stream_options" not in forwarded
+        assert client.headers["Content-Type"] == "application/json"
+        assert result["id"] == "resp_single"
+        assert result["object"] == "response"
+        assert result["created_at"] == created_at
+        assert result["model"] == "qwen3-coder"
+        assert result["usage"] == expected_usage
+
+    async def test_non_streaming_responses_retry_preserves_model_created_and_usage(self) -> None:
+        """Retried non-streaming Responses replies keep initial id and final model, created_at, and usage."""
+        created_at = 1700002100
+        expected_usage = {
+            "input_tokens": 150,
+            "output_tokens": 40,
+            "total_tokens": 190,
+            "output_tokens_details": {"reasoning_tokens": 10},
+        }
+        retry_stream = ResponsesStream("resp_2")
+        retry_completed = _build_responses_completed_sse_event(
+            "resp_2", created_at, "recovered", expected_usage
+        )
+        upstream = _Upstream(
+            RESPONSES_WIRE.reply(
+                "1", ("content", LOOP_BLOCK), ("content", LOOP_BLOCK), ("content", LOOP_BLOCK), finish=None
+            ),
+            retry_stream.start() + retry_stream.content("recovered") + retry_completed,
+        )
+
+        written, client = await _drive_wire(
+            OpenAIGuardRail({"break_loops": True}),
+            RESPONSES_WIRE,
+            upstream,
+            _first_turn(RESPONSES_WIRE, stream=False),
+        )
+        result = json.loads(written)
+
+        assert upstream.calls == 2
+        assert client.headers["Content-Type"] == "application/json"
+        assert result["id"] == "resp_1"
+        assert result["object"] == "response"
+        assert result["created_at"] == created_at
+        assert result["model"] == "qwen3-coder"
+        assert result["usage"] == expected_usage
+        assert result["output"][-1]["content"][0]["text"] == "recovered"
 
 
 class TestUpstreamErrorPropagation:

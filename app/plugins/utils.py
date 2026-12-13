@@ -1,6 +1,6 @@
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.config import ConfigError
 
@@ -149,19 +149,36 @@ def decode_json_object(body: bytes) -> dict | None:
     return parsed
 
 
+@dataclass
+class _AccumulatedStream:
+    """Content, metadata, and usage gathered from OpenAI SSE events."""
+
+    content_parts: list[str] = field(default_factory=list)
+    reasoning_parts: list[str] = field(default_factory=list)
+    tool_calls_by_index: dict[int, dict] = field(default_factory=dict)
+    finish_reason: str | None = None
+    response_id: str | None = None
+    response_object: str | None = None
+    created: int = 0
+    model: str = ""
+    usage: dict | None = None
+
+
 def assemble_non_streaming_response(events: list[dict | None], is_chat: bool = True) -> bytes | None:
     """Assemble a complete OpenAI JSON response from accumulated SSE event dicts.
 
-    Parses content/reasoning/tool_calls from deltas, and returns a
-    properly-formatted non-streaming JSON response.
+    Reads content, reasoning, tool calls, metadata, and usage from stream
+    events and builds one non-streaming JSON response.
 
     Args:
-        events: List of parsed JSON event dicts from OpenAI SSE stream
-            (None entries are skipped).
+        events: List of parsed JSON event dicts from an OpenAI SSE stream.
+            None entries are skipped.
+        is_chat: True for a chat completion response, False for a text
+            completion response.
 
     Returns:
         JSON-encoded bytes of the assembled response, or None if no events
-        were found (indicating the raw bytes should be passed through as-is).
+        were provided.
 
     Example:
         >>> events = [{"id": "abc", "choices": [{"delta": {"content": "hello"}}]}]
@@ -171,74 +188,59 @@ def assemble_non_streaming_response(events: list[dict | None], is_chat: bool = T
     if not events:
         return None
 
-    content_parts, reasoning_parts, tool_calls_by_index, finish_reason, response_id, response_object = (
-        _accumulate_stream(events)
+    accumulated = _accumulate_stream(events)
+    message = _build_message(
+        accumulated.content_parts,
+        accumulated.reasoning_parts,
+        accumulated.tool_calls_by_index,
     )
-    message = _build_message(content_parts, reasoning_parts, tool_calls_by_index)
-    resp = _build_response(
-        is_chat, content_parts, message, finish_reason, response_id, response_object
-    )
-    return json.dumps(resp).encode()
+    response = _build_response(is_chat, accumulated, message)
+    return json.dumps(response).encode()
 
 
-def _accumulate_stream(
-    events: list[dict | None],
-) -> tuple[
-    list[str],
-    list[str],
-    dict[int, dict],
-    str | None,
-    str | None,
-    str | None,
-]:
-    """Accumulate content, reasoning, tool calls, and metadata from SSE events.
+def _accumulate_choice(accumulated: _AccumulatedStream, choice: dict) -> None:
+    """Add text, reasoning, tool calls, and finish reason from one choice."""
+    if choice.get("text") is not None:
+        accumulated.content_parts.append(choice["text"])
+    delta = choice.get("delta") or {}
+    if delta.get("content") is not None:
+        accumulated.content_parts.append(delta["content"])
+    reasoning = delta.get("reasoning")
+    if reasoning is None:
+        reasoning = delta.get("reasoning_content")
+    if reasoning is not None:
+        accumulated.reasoning_parts.append(reasoning)
+    for tool_call in delta.get("tool_calls") or []:
+        _accumulate_tool_call(accumulated.tool_calls_by_index, tool_call)
+    finish_reason = choice.get("finish_reason")
+    if finish_reason is not None:
+        accumulated.finish_reason = finish_reason
 
-    Args:
-        events: List of parsed JSON event dicts (None entries are skipped).
 
-    Returns:
-        A tuple of (content_parts, reasoning_parts, tool_calls_by_index,
-        finish_reason, response_id, response_object).
-    """
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tool_calls_by_index: dict[int, dict] = {}
-    finish_reason: str | None = None
-    response_id: str | None = None
-    response_object: str | None = None
+def _accumulate_stream(events: list[dict | None]) -> _AccumulatedStream:
+    """Accumulate content, reasoning, tool calls, metadata, and usage from SSE events."""
+    accumulated = _AccumulatedStream()
 
-    for data in events:
-        if data is None:
+    for event in events:
+        if event is None:
             continue
-        if response_id is None and "id" in data:
-            response_id = data["id"]
-        if response_object is None and "object" in data:
-            response_object = data["object"].replace(".chunk", "")
-        for choice in data.get("choices") or []:
-            if "text" in choice and choice["text"] is not None:
-                content_parts.append(choice["text"])
-            delta = choice.get("delta") or {}
-            if "content" in delta and delta["content"] is not None:
-                content_parts.append(delta["content"])
-            reasoning = delta.get("reasoning")
-            if reasoning is None:
-                reasoning = delta.get("reasoning_content")
-            if reasoning is not None:
-                reasoning_parts.append(reasoning)
-            for tc in delta.get("tool_calls") or []:
-                _accumulate_tool_call(tool_calls_by_index, tc)
-            fr = choice.get("finish_reason")
-            if fr is not None:
-                finish_reason = fr
+        if accumulated.response_id is None and event.get("id") is not None:
+            accumulated.response_id = event["id"]
+        if accumulated.response_object is None and isinstance(event.get("object"), str):
+            accumulated.response_object = event["object"].replace(".chunk", "")
+        created_value = event.get("created")
+        if isinstance(created_value, int) and not isinstance(created_value, bool) and created_value:
+            accumulated.created = created_value
+        model_value = event.get("model")
+        if isinstance(model_value, str) and model_value:
+            accumulated.model = model_value
+        usage_value = event.get("usage")
+        if isinstance(usage_value, dict):
+            accumulated.usage = usage_value
+        for choice in event.get("choices") or []:
+            _accumulate_choice(accumulated, choice)
 
-    return (
-        content_parts,
-        reasoning_parts,
-        tool_calls_by_index,
-        finish_reason,
-        response_id,
-        response_object,
-    )
+    return accumulated
 
 
 def _accumulate_tool_call(tool_calls_by_index: dict[int, dict], tc: dict) -> None:
@@ -296,54 +298,34 @@ def _build_message(
 
 def _build_response(
     is_chat: bool,
-    content_parts: list[str],
+    accumulated: _AccumulatedStream,
     message: dict,
-    finish_reason: str | None,
-    response_id: str | None,
-    response_object: str | None,
 ) -> dict:
-    """Build the outer OpenAI response dict.
-
-    Args:
-        is_chat: Whether to build a chat or text-completion response.
-        content_parts: Accumulated content fragments.
-        message: The assembled message dict.
-        finish_reason: The finish reason, or None.
-        response_id: The response id, or None.
-        response_object: The response object type, or None.
-
-    Returns:
-        The response dict.
-    """
+    """Build the outer OpenAI response dict from accumulated stream fields."""
     if is_chat:
-        resp: dict = {
-            "id": response_id or "",
-            "object": response_object or "chat.completion",
-            "created": 0,
-            "model": "",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": message,
-                    "finish_reason": finish_reason,
-                }
-            ],
+        choice: dict = {
+            "index": 0,
+            "message": message,
+            "finish_reason": accumulated.finish_reason,
         }
+        default_object = "chat.completion"
     else:
-        resp = {
-            "id": response_id or "",
-            "object": response_object or "text_completion",
-            "created": 0,
-            "model": "",
-            "choices": [
-                {
-                    "text": "".join(content_parts),
-                    "index": 0,
-                    "finish_reason": finish_reason,
-                }
-            ],
+        choice = {
+            "text": "".join(accumulated.content_parts),
+            "index": 0,
+            "finish_reason": accumulated.finish_reason,
         }
-    return resp
+        default_object = "text_completion"
+    response: dict = {
+        "id": accumulated.response_id or "",
+        "object": accumulated.response_object or default_object,
+        "created": accumulated.created,
+        "model": accumulated.model,
+        "choices": [choice],
+    }
+    if accumulated.usage is not None:
+        response["usage"] = accumulated.usage
+    return response
 
 
 class SSEByteDecoder:
