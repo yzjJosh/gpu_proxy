@@ -3,17 +3,17 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import TypedDict, override
+from typing import Awaitable, Callable, NamedTuple, TypedDict, override
 
 from aiodocker.docker import Docker
-
+from opentelemetry.trace import Span, Status, StatusCode
 from app.config import ServiceConfig
 from app.plugins.base import PluginBase
+from app.telemetry.tracing import record_exception, set_current_span_attributes, start_span
 
 _logger = logging.getLogger(__name__)
 
 __all__ = ["LazyStartContainer"]
-
 _DEFAULT_START_TIMEOUT = 120.0
 _HEALTH_POLL_INTERVAL = 1.0
 
@@ -83,33 +83,87 @@ class LazyStartContainer(PluginBase):
         async with self._lock:
             await self._ensure_running(service.container, request_id)
 
+    class _ReadinessResult(NamedTuple):
+        is_ready: bool
+        is_timeout: bool
+
+    def _build_base_span_attributes(
+        self, container: str, is_initially_stopped: bool
+    ) -> dict[str, str | int | float]:
+        attrs: dict[str, str | int | float] = {
+            "gpu_proxy.container": container,
+            "gpu_proxy.lazy_start.was_stopped": is_initially_stopped,
+            "gpu_proxy.lazy_start.start_timeout_s": self._start_timeout,
+        }
+        if self.service_config is not None:
+            attrs["gpu_proxy.service"] = self.service_config.name
+        return attrs
+
+    def _record_precheck_failure(self, container: str, exc: Exception) -> None:
+        error_attrs = self._build_base_span_attributes(container, False)
+        error_attrs["gpu_proxy.lazy_start.is_ready"] = False
+        error_attrs["gpu_proxy.lazy_start.is_timeout"] = False
+        with start_span("gpu_proxy.lazy_start", attributes=error_attrs):
+            record_exception(exc)
+
+    async def _wait_until_container_ready(
+        self,
+        container: str,
+        initial_data: _ContainerInfo,
+        show_container: Callable[[], Awaitable[_ContainerInfo]],
+        span: Span,
+    ) -> _ReadinessResult:
+        deadline = _ready_deadline(initial_data, self._start_timeout)
+        if deadline is None:
+            _logger.warning(
+                "Container %s has no readable start time; forwarding anyway",
+                container,
+            )
+            return self._ReadinessResult(is_ready=False, is_timeout=False)
+        data = initial_data
+        while not _is_ready(data):
+            if datetime.now(timezone.utc) >= deadline:
+                span.set_status(Status(StatusCode.ERROR, "container start timed out"))
+                _logger.warning(
+                    "Container %s not ready within %ss of its start; forwarding anyway",
+                    container,
+                    self._start_timeout,
+                )
+                return self._ReadinessResult(is_ready=False, is_timeout=True)
+            await asyncio.sleep(_HEALTH_POLL_INTERVAL)
+            data = await show_container()
+        return self._ReadinessResult(is_ready=True, is_timeout=False)
+
     async def _ensure_running(self, container: str, request_id: int) -> None:
         async with Docker() as docker:
-            target = await docker.containers.get(container)
-            data = await target.show()
+            try:
+                target = await docker.containers.get(container)
+                data = await target.show()
+            except Exception as exc:
+                self._record_precheck_failure(container, exc)
+                raise
+
             if _is_ready(data):
                 return
-            if not data["State"]["Running"]:
-                _logger.info(
-                    "Starting container %s for request %d", container, request_id
-                )
-                await target.start()
-                data = await target.show()
-            deadline = _ready_deadline(data, self._start_timeout)
-            if deadline is None:
-                _logger.warning(
-                    "Container %s has no readable start time; forwarding anyway",
-                    container,
-                )
-                return
-            while not _is_ready(data):
-                if datetime.now(timezone.utc) >= deadline:
-                    _logger.warning(
-                        "Container %s not ready within %ss of its start;"
-                        " forwarding anyway",
-                        container,
-                        self._start_timeout,
+
+            is_initially_stopped = not data["State"]["Running"]
+            span_attrs = self._build_base_span_attributes(container, is_initially_stopped)
+            with start_span("gpu_proxy.lazy_start", attributes=span_attrs) as span:
+                readiness = self._ReadinessResult(is_ready=False, is_timeout=False)
+                try:
+                    if is_initially_stopped:
+                        _logger.info(
+                            "Starting container %s for request %d", container, request_id
+                        )
+                        await target.start()
+                        data = await target.show()
+                    readiness = await self._wait_until_container_ready(
+                        container, data, target.show, span
                     )
-                    return
-                await asyncio.sleep(_HEALTH_POLL_INTERVAL)
-                data = await target.show()
+                finally:
+                    set_current_span_attributes(
+                        {
+                            "gpu_proxy.lazy_start.is_ready": readiness.is_ready,
+                            "gpu_proxy.lazy_start.is_timeout": readiness.is_timeout,
+                        }
+                    )

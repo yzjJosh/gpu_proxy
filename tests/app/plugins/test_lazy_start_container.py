@@ -8,6 +8,9 @@ from types import TracebackType
 from typing import Callable
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from app.config import ServiceConfig
 from app.plugins.lazy_start_container import LazyStartContainer
@@ -48,8 +51,13 @@ def _state(
 class FakeDockerContainer:
     """A scriptable container: show() walks a state list, start() counts."""
 
-    def __init__(self, states: list[dict[str, dict]]) -> None:
+    def __init__(
+        self,
+        states: list[dict[str, dict]],
+        start_error: Exception | None = None,
+    ) -> None:
         self._states = list(states)
+        self._start_error = start_error
         self.shows: int = 0
         self.starts: int = 0
 
@@ -62,6 +70,8 @@ class FakeDockerContainer:
 
     async def start(self) -> None:
         self.starts += 1
+        if self._start_error is not None:
+            raise self._start_error
 
 
 class FakeDockerContainers:
@@ -346,3 +356,119 @@ class TestLazyStartContainerName:
         """A configured name overrides the default."""
         plugin = LazyStartContainer({"name": "lazy-start"})
         assert plugin.name() == "lazy-start"
+
+
+def _assert_lazy_start_span(
+    span_exporter: InMemorySpanExporter,
+    *,
+    is_initially_stopped: bool,
+    is_ready: bool,
+    is_timeout: bool,
+    expected_status: StatusCode,
+) -> ReadableSpan:
+    """Assert one gpu_proxy.lazy_start span with expected attributes and return it."""
+    finished = span_exporter.get_finished_spans()
+    assert [span.name for span in finished] == ["gpu_proxy.lazy_start"]
+    span = finished[0]
+    attrs = span.attributes
+    assert attrs["gpu_proxy.service"] == "lazy"
+    assert attrs["gpu_proxy.container"] == "lazy-svc"
+    assert attrs["gpu_proxy.lazy_start.was_stopped"] is is_initially_stopped
+    assert attrs["gpu_proxy.lazy_start.is_ready"] is is_ready
+    assert attrs["gpu_proxy.lazy_start.is_timeout"] is is_timeout
+    assert attrs["gpu_proxy.lazy_start.start_timeout_s"] == _SHORT_START_TIMEOUT
+    assert span.status.status_code == expected_status
+    return span
+
+
+class TestLazyStartContainerTelemetry:
+    """LazyStartContainer emits spans only when starting or failing to inspect a container."""
+
+    async def test_already_ready_container_emits_no_span(
+        self, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """An already running and healthy container emits zero lazy_start spans."""
+        container = FakeDockerContainer([_state(True, "healthy")])
+        _patch_docker(monkeypatch, container)
+        plugin = LazyStartContainer({}, _service())
+        await plugin.prepare_target(1, "/v1/models")
+        assert span_exporter.get_finished_spans() == ()
+
+    async def test_cold_start_success_emits_span_with_ready_attributes(
+        self, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Starting a stopped container emits gpu_proxy.lazy_start with was_stopped and is_ready."""
+        container = FakeDockerContainer(
+            [
+                _state(False),
+                _state(True, "healthy", _started_ago(0.0)),
+            ]
+        )
+        _patch_docker(monkeypatch, container)
+        plugin = LazyStartContainer({"start_timeout": _SHORT_START_TIMEOUT}, _service())
+        await plugin.prepare_target(1, "/v1/models")
+        _assert_lazy_start_span(
+            span_exporter,
+            is_initially_stopped=True,
+            is_ready=True,
+            is_timeout=False,
+            expected_status=StatusCode.UNSET,
+        )
+
+    async def test_start_timeout_emits_error_span(
+        self, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """A container that fails to become ready before the deadline emits an error span."""
+        container = FakeDockerContainer(
+            [_state(False), _state(True, "starting", _started_ago(1.0))]
+        )
+        _patch_docker(monkeypatch, container)
+        plugin = LazyStartContainer({"start_timeout": _SHORT_START_TIMEOUT}, _service())
+        await plugin.prepare_target(1, "/v1/models")
+        _assert_lazy_start_span(
+            span_exporter,
+            is_initially_stopped=True,
+            is_ready=False,
+            is_timeout=True,
+            expected_status=StatusCode.ERROR,
+        )
+
+    async def test_docker_precheck_error_emits_error_span_and_reraises(
+        self, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """A Docker API error before readiness check emits an error span with exception event."""
+        _patch_docker(monkeypatch, error=RuntimeError("docker daemon unreachable"))
+        plugin = LazyStartContainer({"start_timeout": _SHORT_START_TIMEOUT}, _service())
+        with pytest.raises(RuntimeError, match="docker daemon unreachable"):
+            await plugin.prepare_target(1, "/v1/models")
+        span = _assert_lazy_start_span(
+            span_exporter,
+            is_initially_stopped=False,
+            is_ready=False,
+            is_timeout=False,
+            expected_status=StatusCode.ERROR,
+        )
+        assert any(event.name == "exception" for event in span.events)
+
+    async def test_container_start_error_records_single_exception_event(
+        self, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """A failure from target.start records one exception event on the lazy_start span."""
+        container = FakeDockerContainer(
+            [_state(False)],
+            start_error=RuntimeError("container start failed"),
+        )
+        _patch_docker(monkeypatch, container)
+        plugin = LazyStartContainer({"start_timeout": _SHORT_START_TIMEOUT}, _service())
+        with pytest.raises(RuntimeError, match="container start failed"):
+            await plugin.prepare_target(1, "/v1/models")
+        span = _assert_lazy_start_span(
+            span_exporter,
+            is_initially_stopped=True,
+            is_ready=False,
+            is_timeout=False,
+            expected_status=StatusCode.ERROR,
+        )
+        exception_events = [event for event in span.events if event.name == "exception"]
+        assert len(exception_events) == 1
+        assert exception_events[0].attributes["exception.message"] == "container start failed"

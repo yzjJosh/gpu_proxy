@@ -16,6 +16,7 @@ _CHAT_API_FORMAT = ChatCompletionsAPIFormat()
 _PROMPT_TOKENS = 12
 _COMPLETION_TOKENS = 34
 _TOTAL_TOKENS = 46
+_REASONING_TOKENS = 9
 
 
 def _build_chat_stream_chunk(*choices: dict) -> dict:
@@ -435,6 +436,35 @@ class TestChatCompletionsFormatOperations:
         assert _CHAT_API_FORMAT.extract_token_usage(stream_event) == TokenUsage(
             _PROMPT_TOKENS, _COMPLETION_TOKENS, _TOTAL_TOKENS
         )
+
+    def test_extract_token_usage_reads_reasoning_tokens(self) -> None:
+        """Nested completion_tokens_details.reasoning_tokens populates TokenUsage.reasoning_tokens."""
+        stream_event = {
+            "usage": {
+                "prompt_tokens": _PROMPT_TOKENS,
+                "completion_tokens": _COMPLETION_TOKENS,
+                "total_tokens": _TOTAL_TOKENS,
+                "completion_tokens_details": {"reasoning_tokens": _REASONING_TOKENS},
+            }
+        }
+        assert _CHAT_API_FORMAT.extract_token_usage(stream_event) == TokenUsage(
+            _PROMPT_TOKENS, _COMPLETION_TOKENS, _TOTAL_TOKENS, _REASONING_TOKENS
+        )
+
+    @pytest.mark.parametrize(
+        "stream_event, expected_model",
+        [
+            ({"model": "qwen3-32b"}, "qwen3-32b"),
+            ({"model": ""}, None),
+            ({"model": 123}, None),
+            ({}, None),
+        ],
+    )
+    def test_extract_response_model(
+        self, stream_event: dict, expected_model: str | None
+    ) -> None:
+        """Non-empty string model fields are extracted from chat stream chunks."""
+        assert _CHAT_API_FORMAT.extract_response_model(stream_event) == expected_model
 
     @pytest.mark.parametrize("stream_event", [{}, {"usage": None}, {"choices": []}])
     def test_extract_token_usage_returns_none_when_absent(self, stream_event: dict) -> None:

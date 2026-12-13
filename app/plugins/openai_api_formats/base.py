@@ -17,6 +17,7 @@ __all__ = [
     "build_tool_call_update",
     "extract_chat_delta_reasoning",
     "extract_chat_tool_call_fields",
+    "extract_reasoning_tokens",
     "find_api_format_by_exact_path",
     "find_api_format_by_path_prefix",
     "find_matching_path_prefix",
@@ -30,6 +31,7 @@ class TokenUsage(NamedTuple):
     input_tokens: int
     output_tokens: int
     total_tokens: int
+    reasoning_tokens: int | None = None
 
 
 class RequestOverrides(NamedTuple):
@@ -180,6 +182,17 @@ class OpenAIAPIFormat(abc.ABC):
             The token usage counts, or None if the event has none.
         """
 
+    def extract_response_model(self, _stream_event: dict) -> str | None:
+        """Extract the model name reported by one stream event.
+
+        Args:
+            _stream_event: One parsed JSON event from the upstream SSE stream.
+
+        Returns:
+            The model string, or None when absent.
+        """
+        return None
+
     @abc.abstractmethod
     def assemble_non_streaming_response(self, stream_events: list[dict]) -> bytes | None:
         """Build a full JSON response body for a client that did not request streaming.
@@ -287,6 +300,25 @@ def extract_chat_tool_call_fields(tool_call: dict) -> tuple[str, str]:
     return function.get("name") or "", function.get("arguments") or ""
 
 
+def extract_reasoning_tokens(usage: dict, details_key: str) -> int | None:
+    """Return reported reasoning tokens from a usage details block, or None.
+
+    Args:
+        usage: Token usage mapping from an OpenAI response event.
+        details_key: Nested details field name holding reasoning_tokens.
+
+    Returns:
+        The integer reasoning token count, or None when absent.
+    """
+    details = usage.get(details_key)
+    if not isinstance(details, dict):
+        return None
+    raw_reasoning = details.get("reasoning_tokens")
+    if isinstance(raw_reasoning, int) and not isinstance(raw_reasoning, bool):
+        return raw_reasoning
+    return None
+
+
 class ChoicesBasedAPIFormat(OpenAIAPIFormat):
     """Shared base class for OpenAI APIs whose stream chunks carry a choices list."""
 
@@ -322,11 +354,20 @@ class ChoicesBasedAPIFormat(OpenAIAPIFormat):
         usage = stream_event["usage"]
         if not isinstance(usage, dict):
             return None
+        reasoning_tokens = extract_reasoning_tokens(usage, "completion_tokens_details")
         return TokenUsage(
             usage.get("prompt_tokens", 0),
             usage.get("completion_tokens", 0),
             usage.get("total_tokens", 0),
+            reasoning_tokens,
         )
+
+    @override
+    def extract_response_model(self, stream_event: dict) -> str | None:
+        model = stream_event.get("model")
+        if isinstance(model, str) and model:
+            return model
+        return None
 
 
 def standardize_json_arguments(arguments: str) -> str:

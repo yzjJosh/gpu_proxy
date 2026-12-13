@@ -5,7 +5,7 @@ import logging
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import AsyncIterator, Awaitable, Callable, Iterable, Self
+from typing import AsyncIterator, Awaitable, Callable, Iterable, NamedTuple, Self
 from urllib.parse import urlparse
 
 from app.config import ConfigError, ServiceConfig
@@ -28,6 +28,7 @@ from app.plugins.utils import (
     ToolCallExclusion,
     parse_tool_call_exclusions,
 )
+from app.telemetry.tracing import get_request_trace_context, set_request_span_attributes, use_attempt_trace_context
 
 _TOOL_CALL_HASH_MIN_LENGTH = 32
 _DEFAULT_MIN_LOOP_DISTANCE = 50
@@ -40,7 +41,6 @@ _API_FORMATS: tuple[ConversationAPIFormat, ...] = (_CHAT_API_FORMAT, ResponsesAP
 __all__ = ["OpenAIGuardRail"]
 
 _logger = logging.getLogger(__name__)
-
 
 _RETRY_LOOP = 1
 _RETRY_DUP_TOOL_CALL = 2
@@ -1332,19 +1332,24 @@ class OpenAIGuardRail(PluginBase):
         message_history.apply_to_request()
         return _encode_request_body(headers, data)
 
+    class _ResumedRequest(NamedTuple):
+        headers: dict[str, str]
+        body: bytes
+        is_resumed: bool
+
     def _resume_states(
         self,
         headers: dict[str, str],
         body: bytes,
         resumption_state: _ResumptionState | None,
         api_format: ConversationAPIFormat,
-    ) -> tuple[dict[str, str], bytes]:
+    ) -> _ResumedRequest:
         """Recover reasoning and insert missing assistant messages from resumption state."""
         if not resumption_state or not resumption_state.messages:
-            return headers, body
+            return self._ResumedRequest(headers, body, False)
         decoded = _decode_editable_message_history(body, api_format)
         if decoded is None:
-            return headers, body
+            return self._ResumedRequest(headers, body, False)
         data, message_history = decoded
         msgs = message_history.messages
         _logger.debug(
@@ -1352,7 +1357,7 @@ class OpenAIGuardRail(PluginBase):
             len(msgs),
             len(resumption_state.messages),
         )
-        resumed = False
+        is_resumed = False
         saved_by_tc = {}
         for saved in resumption_state.messages:
             for tc in saved.get("tool_calls") or []:
@@ -1390,7 +1395,7 @@ class OpenAIGuardRail(PluginBase):
                         i,
                         tc_id,
                     )
-                    resumed = True
+                    is_resumed = True
         if insertions:
             for idx, saved in reversed(insertions):
                 msg_to_insert = {k: v for k, v in saved.items() if k != "tool_call_ids"}
@@ -1423,12 +1428,136 @@ class OpenAIGuardRail(PluginBase):
                             len(saved_reasoning),
                         )
                         msgs[i]["reasoning_content"] = saved_reasoning
-                        resumed = True
+                        is_resumed = True
                     j -= 1
-        if not resumed:
-            return headers, body
+        if not is_resumed:
+            return self._ResumedRequest(headers, body, False)
         message_history.apply_to_request()
-        return _encode_request_body(headers, data)
+        new_headers, new_body = _encode_request_body(headers, data)
+        return self._ResumedRequest(new_headers, new_body, True)
+
+    class _RetryTelemetryCounts:
+        def __init__(self) -> None:
+            self.loop_retries: int = 0
+            self.dup_tool_call_retries: int = 0
+            self.no_final_output_retries: int = 0
+            self.invalid_tool_call_retries: int = 0
+            self.trigger_reasons: list[str] = []
+
+    @staticmethod
+    def _get_retry_reason_name(reason: int) -> str:
+        return {
+            _RETRY_LOOP: "loop_detection",
+            _RETRY_DUP_TOOL_CALL: "dup_tool_call",
+            _RETRY_NO_FINAL_OUTPUT: "no_final_output",
+            _RETRY_INVALID_TOOL_CALL: "invalid_tool_call",
+        }.get(reason, "unknown")
+
+    def _create_session(
+        self,
+        is_streaming: bool,
+        body: bytes,
+        api_format: ConversationAPIFormat,
+        resumption_state: _ResumptionState | None,
+        response: AbstractMutatingResponse,
+        web_request: web.Request,
+    ) -> _Session:
+        return _Session(
+            is_streaming,
+            self.config.get("max_retry_attempt", 2),
+            self.config.get("break_loops", False),
+            self._min_loop_distance,
+            self.config.get("force_final_output", False),
+            self.config.get("dedup_tool_calls", False),
+            self.config.get("validate_tool_calls", False),
+            response,
+            web_request,
+            api_format,
+            _read_request_history(json.loads(body), api_format),
+            resumption_state,
+            self._dedup_exclusions,
+        )
+
+    def _record_retry_reason(
+        self, reason: int, counts: _RetryTelemetryCounts
+    ) -> None:
+        reason_name = self._get_retry_reason_name(reason)
+        if reason_name not in counts.trigger_reasons:
+            counts.trigger_reasons.append(reason_name)
+        if reason == _RETRY_LOOP:
+            counts.loop_retries += 1
+            self._telemetry.record_generic_loop()
+        elif reason == _RETRY_DUP_TOOL_CALL:
+            counts.dup_tool_call_retries += 1
+            self._telemetry.record_duplicate_tool_call()
+        elif reason == _RETRY_NO_FINAL_OUTPUT:
+            counts.no_final_output_retries += 1
+            self._telemetry.record_no_final_output()
+        elif reason == _RETRY_INVALID_TOOL_CALL:
+            counts.invalid_tool_call_retries += 1
+            self._telemetry.record_invalid_tool_call()
+        self._publish_ui()
+
+    @staticmethod
+    def _emit_guard_rail_telemetry(
+        session: _Session,
+        counts: _RetryTelemetryCounts,
+        is_resumption_hit: bool,
+    ) -> None:
+        is_exhausted = session.retries > 0 and session.retries >= session.max_retries
+        guard_rail_attrs: dict[str, str | int | float] = {
+            "gpu_proxy.guard_rail.retries": session.retries,
+            "gpu_proxy.guard_rail.loop_retries": counts.loop_retries,
+            "gpu_proxy.guard_rail.dup_tool_call_retries": counts.dup_tool_call_retries,
+            "gpu_proxy.guard_rail.no_final_output_retries": counts.no_final_output_retries,
+            "gpu_proxy.guard_rail.invalid_tool_call_retries": counts.invalid_tool_call_retries,
+            "gpu_proxy.guard_rail.resumption_hit": is_resumption_hit,
+            "gpu_proxy.guard_rail.exhausted": is_exhausted,
+        }
+        if session.retries > 0 and counts.trigger_reasons:
+            guard_rail_attrs["gpu_proxy.guard_rail.trigger_reasons"] = ",".join(
+                counts.trigger_reasons
+            )
+        set_request_span_attributes(guard_rail_attrs)
+
+    async def _run_retry_loop(
+        self,
+        headers: dict[str, str],
+        body: bytes,
+        path: str,
+        web_request: web.Request,
+        forward: Callable[
+            [dict[str, str], bytes, str, web.Request, AbstractMutatingResponse],
+            Awaitable[bool],
+        ],
+        session: _Session,
+        api_format: ConversationAPIFormat,
+        retry_counts: _RetryTelemetryCounts,
+    ) -> bool:
+        result = False
+        modified_headers, modified_body = headers, body
+        while session.retries <= session.max_retries:
+            try:
+                result = await self._forward_request(
+                    modified_headers, modified_body, path, web_request, forward, session
+                )
+                break
+            except _Retry as e:
+                self._record_retry_reason(e.reason, retry_counts)
+                _logger.info("Loop detection retry triggered: %s", e.message)
+                session.retries += 1
+                session.on_retry()
+                session.resumption_state().finalize_turn()
+                modified_headers, modified_body = self._append_msg(
+                    headers,
+                    body,
+                    [
+                        session.resumption_state().messages[-1],
+                        {"role": "system", "content": e.message},
+                    ],
+                    api_format,
+                )
+        return result
 
     async def handle_overridden_request(
         self,
@@ -1460,66 +1589,30 @@ class OpenAIGuardRail(PluginBase):
         _logger.debug("[OpenAIGuardRail] Intercepting %s", path)
         api_format = self._select_api_format(path)
         is_streaming = self._is_streaming_request(body)
-        resumption_state = self._pop_resumption_state(_read_request_history(json.loads(body), api_format))
-        headers, body = self._resume_states(headers, body, resumption_state, api_format)
-        headers, body = self._force_stream(headers, body, api_format)
+        request_context = get_request_trace_context()
+        if request_context is not None and request_context.is_client_stream is None:
+            request_context.is_client_stream = is_streaming
 
-        session = _Session(
-            is_streaming,
-            self.config.get("max_retry_attempt", 2),
-            self.config.get("break_loops", False),
-            self._min_loop_distance,
-            self.config.get("force_final_output", False),
-            self.config.get("dedup_tool_calls", False),
-            self.config.get("validate_tool_calls", False),
-            response,
-            web_request,
-            api_format,
-            _read_request_history(json.loads(body), api_format),
-            resumption_state,
-            self._dedup_exclusions,
+        resumption_state = self._pop_resumption_state(
+            _read_request_history(json.loads(body), api_format)
+        )
+        resumed = self._resume_states(headers, body, resumption_state, api_format)
+        headers, body = self._force_stream(resumed.headers, resumed.body, api_format)
+        session = self._create_session(
+            is_streaming, body, api_format, resumption_state, response, web_request
         )
 
-        result = False
-        modified_headers, modified_body = headers, body
-        while session.retries <= session.max_retries:
-            try:
-                result = await self._forward_request(
-                    modified_headers,
-                    modified_body,
-                    path,
-                    web_request,
-                    forward,
-                    session,
-                )
-                break
-            except _Retry as e:
-                if e.reason == _RETRY_LOOP:
-                    self._telemetry.record_generic_loop()
-                elif e.reason == _RETRY_DUP_TOOL_CALL:
-                    self._telemetry.record_duplicate_tool_call()
-                elif e.reason == _RETRY_NO_FINAL_OUTPUT:
-                    self._telemetry.record_no_final_output()
-                elif e.reason == _RETRY_INVALID_TOOL_CALL:
-                    self._telemetry.record_invalid_tool_call()
-                self._publish_ui()
-                _logger.info("Loop detection retry triggered: %s", e.message)
-                session.retries += 1
-                session.on_retry()
-                session.resumption_state().finalize_turn()
-                modified_headers, modified_body = self._append_msg(
-                    headers,
-                    body,
-                    [
-                        session.resumption_state().messages[-1],
-                        {"role": "system", "content": e.message},
-                    ],
-                    api_format,
-                )
-        await session.flush()
-        if session.is_ok:
-            self._push_resumption_state(session.resumption_state())
-        return result
+        retry_counts = self._RetryTelemetryCounts()
+        try:
+            result = await self._run_retry_loop(
+                headers, body, path, web_request, forward, session, api_format, retry_counts
+            )
+            await session.flush()
+            if session.is_ok:
+                self._push_resumption_state(session.resumption_state())
+            return result
+        finally:
+            self._emit_guard_rail_telemetry(session, retry_counts, resumed.is_resumed)
 
     async def _forward_request(
         self,
@@ -1536,9 +1629,10 @@ class OpenAIGuardRail(PluginBase):
         """Forward a request to the upstream service, capturing the response."""
 
         capture = CaptureResponse()
-        forward_task = asyncio.create_task(
-            forward(headers, body, path, web_request, capture)
-        )
+        with use_attempt_trace_context(attempt_index=session.retries) as attempt_context:
+            forward_task = asyncio.create_task(
+                forward(headers, body, path, web_request, capture)
+            )
         prep_task = asyncio.create_task(capture.wait_prepared())
 
         is_ok = False
@@ -1595,12 +1689,8 @@ class OpenAIGuardRail(PluginBase):
         except Exception as e:
             _logger.error("[OpenAIGuardRail] Relay error: %s", e, exc_info=True)
             if isinstance(e, _Retry):
-                retry_reason_str = {
-                    _RETRY_LOOP: "loop_detection",
-                    _RETRY_DUP_TOOL_CALL: "dup_tool_call",
-                    _RETRY_NO_FINAL_OUTPUT: "no_final_output",
-                    _RETRY_INVALID_TOOL_CALL: "invalid_tool_call",
-                }.get(e.reason, "unknown")
+                retry_reason_str = self._get_retry_reason_name(e.reason)
+                attempt_context.abort_reason = retry_reason_str
                 raise
         finally:
             prep_task.cancel()

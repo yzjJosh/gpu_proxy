@@ -6,7 +6,7 @@ import logging
 import sys
 import threading
 import traceback
-from typing import Optional
+from typing import Callable, Optional
 
 __all__ = ["EventLoopWatchdog"]
 
@@ -16,15 +16,15 @@ _TIMEOUT = 60
 
 
 class EventLoopWatchdog:
-    """Monitors the asyncio event loop for blocking.
+    """Detect when the event loop stops responding and report stalls."""
 
-    Runs a background thread that expects a periodic ping from the main
-    event loop. If no ping arrives within the configured interval, logs
-    a warning with a stack trace of the main thread.
-    """
-
-    def __init__(self, timeout: float = _TIMEOUT) -> None:
+    def __init__(
+        self,
+        timeout: float = _TIMEOUT,
+        on_stall: Callable[[float], None] | None = None,
+    ) -> None:
         self._timeout = timeout
+        self._on_stall = on_stall
         self._ping_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -73,5 +73,10 @@ class EventLoopWatchdog:
                     )
                 else:
                     _logger.warning("Event loop blocked for >%ds — main thread frame unavailable", self._timeout)
+                if self._on_stall is not None:
+                    try:
+                        self._on_stall(self._timeout)
+                    except Exception:
+                        _logger.error("Watchdog stall callback failed", exc_info=True)
             else:
                 self._ping_event.clear()

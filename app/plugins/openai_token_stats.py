@@ -5,19 +5,32 @@ import json
 import logging
 import time
 import math
-from typing import Callable, override
+from collections import deque
+from typing import Callable, NamedTuple, override
 
+from opentelemetry import trace
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from tiktoken import get_encoding
 
 from app.config import ServiceConfig
 from app.plugins.base import PluginBase
-from app.plugins.openai_api_formats.base import OpenAIAPIFormat, find_api_format_by_path_prefix
+from app.plugins.openai_api_formats.base import (
+    OpenAIAPIFormat,
+    TokenUsage,
+    find_api_format_by_path_prefix,
+)
 from app.plugins.openai_api_formats.chat_completions import ChatCompletionsAPIFormat
 from app.plugins.openai_api_formats.legacy_completions import LegacyCompletionsAPIFormat
 from app.plugins.openai_api_formats.responses import ResponsesAPIFormat
-from app.plugins.utils import SSEByteDecoder
-from app.plugins.utils import decode_json_object
-from collections import deque
+from app.plugins.utils import SSEByteDecoder, decode_json_object
+from app.telemetry.setup import get_tracer
+from app.telemetry.tracing import (
+    AttemptTraceContext,
+    RequestTraceContext,
+    UpstreamDispatchObserver,
+    get_attempt_trace_context,
+    get_request_trace_context,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -25,6 +38,34 @@ __all__ = ["OpenAITokenStats"]
 
 _PREFILLING = 0
 _GENERATING = 1
+_TRACER_NAME = "gpu_proxy"
+_MILLIS_PER_SECOND = 1000.0
+_MIN_DECODE_DURATION_SECONDS = 0.001
+_HTTP_CLIENT_ERROR_MIN = 400
+_HTTP_INTERNAL_SERVER_ERROR = 500
+_UNKNOWN_MODEL = "unknown"
+
+
+class _GenAISpanSpec(NamedTuple):
+    span_name: str
+    operation_name: str
+
+
+class _LLMCallOutcome(NamedTuple):
+    outcome: str
+    abort_reason: str | None
+
+
+class _UsageAttribution(NamedTuple):
+    attributes: dict[str, str | int | float]
+    estimated_output_tokens: int
+
+
+_GEN_AI_SPAN_SPECS: dict[str, _GenAISpanSpec] = {
+    "/v1/chat/completions": _GenAISpanSpec("gen_ai.chat", "chat"),
+    "/v1/completions": _GenAISpanSpec("gen_ai.completions", "text_completion"),
+    "/v1/responses": _GenAISpanSpec("gen_ai.responses", "responses"),
+}
 _API_FORMATS: tuple[OpenAIAPIFormat, ...] = (
     ChatCompletionsAPIFormat(),
     LegacyCompletionsAPIFormat(),
@@ -33,7 +74,14 @@ _API_FORMATS: tuple[OpenAIAPIFormat, ...] = (
 
 
 class _RequestState:
-    def __init__(self, api_format: OpenAIAPIFormat) -> None:
+    def __init__(
+        self,
+        api_format: OpenAIAPIFormat,
+        request_model: str,
+        is_client_stream: bool,
+        entry_service: str,
+        leaf_service: str,
+    ) -> None:
         self.state: int = _PREFILLING
         self.state_change_timestamp: float = 0.0
         self.is_stream: bool = False
@@ -42,6 +90,201 @@ class _RequestState:
         self.decoder: SSEByteDecoder = SSEByteDecoder()
         self.request_toks: int = 0
         self.api_format: OpenAIAPIFormat = api_format
+        self.request_model: str = request_model
+        self.is_client_stream: bool = is_client_stream
+        self.entry_service: str = entry_service
+        self.leaf_service: str = leaf_service
+        self.dispatch_monotonic: float | None = None
+        self.first_token_monotonic: float | None = None
+        self.generated_texts: list[str] = []
+        self.reported_usage: TokenUsage | None = None
+        self.response_model: str | None = None
+        self.active_span: Span | None = None
+
+    def reset_for_dispatch(self) -> None:
+        self.state = _PREFILLING
+        self.state_change_timestamp = time.time()
+        self.buffer.clear()
+        self.sse_events.clear()
+        self.decoder = SSEByteDecoder()
+        self.dispatch_monotonic = time.monotonic()
+        self.first_token_monotonic = None
+        self.generated_texts.clear()
+        self.reported_usage = None
+        self.response_model = None
+
+
+def _classify_llm_outcome(
+    status_code: int | None,
+    error_message: str | None,
+    is_cancelled: bool,
+    attempt_context: AttemptTraceContext,
+) -> _LLMCallOutcome:
+    if is_cancelled:
+        if attempt_context.abort_reason:
+            return _LLMCallOutcome("aborted_guard_rail", attempt_context.abort_reason)
+        return _LLMCallOutcome("cancelled_client", None)
+    if (
+        error_message is not None
+        or status_code is None
+        or status_code >= _HTTP_INTERNAL_SERVER_ERROR
+    ):
+        return _LLMCallOutcome("upstream_error", None)
+    if _HTTP_CLIENT_ERROR_MIN <= status_code < _HTTP_INTERNAL_SERVER_ERROR:
+        return _LLMCallOutcome("client_error", None)
+    return _LLMCallOutcome("succeeded", None)
+
+
+def _add_speed_attributes(
+    attrs: dict[str, str | int | float],
+    state: _RequestState,
+    end_monotonic: float,
+    usage: TokenUsage | None,
+    estimated_output_tokens: int,
+) -> None:
+    if state.first_token_monotonic is None or state.dispatch_monotonic is None:
+        return
+    ttft_s = state.first_token_monotonic - state.dispatch_monotonic
+    attrs["gpu_proxy.llm.ttft_ms"] = max(0.0, ttft_s * _MILLIS_PER_SECOND)
+    prefill_tokens = (
+        usage.input_tokens
+        if usage is not None and usage.input_tokens > 0
+        else state.request_toks
+    )
+    if prefill_tokens > 0 and ttft_s > 0.0:
+        attrs["gpu_proxy.llm.prefill_tps"] = prefill_tokens / ttft_s
+    decode_tokens = (
+        usage.output_tokens
+        if usage is not None and usage.output_tokens > 0
+        else estimated_output_tokens
+    )
+    decode_s = end_monotonic - state.first_token_monotonic
+    if decode_tokens > 0 and decode_s > _MIN_DECODE_DURATION_SECONDS:
+        attrs["gpu_proxy.llm.gen_tps"] = decode_tokens / decode_s
+
+
+class _UpstreamSpanObserver(UpstreamDispatchObserver):
+    def __init__(
+        self,
+        state: _RequestState,
+        request_context: RequestTraceContext | None,
+        attempt_context: AttemptTraceContext,
+        count_tokens: Callable[[str], int],
+    ) -> None:
+        self._state = state
+        self._request_context = request_context
+        self._attempt_context = attempt_context
+        self._count_tokens = count_tokens
+
+    @override
+    def on_upstream_start(self, upstream_role: str) -> None:
+        self._state.reset_for_dispatch()
+        span_spec = _GEN_AI_SPAN_SPECS[self._state.api_format.endpoint_path]
+        parent_context = None
+        if (
+            self._request_context is not None
+            and self._request_context.request_span.get_span_context().is_valid
+        ):
+            parent_context = trace.set_span_in_context(self._request_context.request_span)
+        initial_attrs: dict[str, str | int | float] = {
+            "gen_ai.provider.name": "openai",
+            "gen_ai.request.model": self._state.request_model,
+            "llm.caller": self._state.entry_service,
+            "gpu_proxy.service": self._state.entry_service,
+            "gpu_proxy.leaf_service": self._state.leaf_service,
+            "gpu_proxy.llm.upstream_role": upstream_role,
+            "gpu_proxy.llm.attempt_index": self._attempt_context.attempt_index,
+            "gpu_proxy.llm.is_stream": self._state.is_client_stream,
+            "gpu_proxy.llm.estimated_input_tokens": self._state.request_toks,
+        }
+        self._state.active_span = get_tracer(_TRACER_NAME).start_span(
+            span_spec.span_name,
+            context=parent_context,
+            kind=SpanKind.CLIENT,
+            attributes=initial_attrs,
+        )
+
+    def _build_usage_attribution(self, usage: TokenUsage | None) -> _UsageAttribution:
+        if usage is not None:
+            attrs: dict[str, str | int | float] = {
+                "gen_ai.usage.input_tokens": usage.input_tokens,
+                "gen_ai.usage.output_tokens": usage.output_tokens,
+                "gen_ai.usage.total_tokens": usage.total_tokens,
+            }
+            if usage.reasoning_tokens is not None:
+                attrs["gen_ai.usage.reasoning.output_tokens"] = usage.reasoning_tokens
+            return _UsageAttribution(attributes=attrs, estimated_output_tokens=0)
+        estimated_output_tokens = (
+            self._count_tokens("".join(self._state.generated_texts))
+            if self._state.generated_texts
+            else 0
+        )
+        return _UsageAttribution(
+            attributes={"gpu_proxy.llm.estimated_output_tokens": estimated_output_tokens},
+            estimated_output_tokens=estimated_output_tokens,
+        )
+
+    def _propagate_resolved_model(self) -> None:
+        if self._request_context is None:
+            return
+        resolved_model = self._state.response_model or (
+            self._state.request_model
+            if self._state.request_model != _UNKNOWN_MODEL
+            else None
+        )
+        if resolved_model:
+            self._request_context.record_model(
+                self._attempt_context.attempt_index, resolved_model
+            )
+
+    @override
+    def on_upstream_end(
+        self,
+        status_code: int | None,
+        error_message: str | None,
+        is_cancelled: bool,
+    ) -> None:
+        span = self._state.active_span
+        if span is None:
+            return
+        self._state.active_span = None
+        end_monotonic = time.monotonic()
+        span_spec = _GEN_AI_SPAN_SPECS[self._state.api_format.endpoint_path]
+        call_outcome = _classify_llm_outcome(
+            status_code, error_message, is_cancelled, self._attempt_context
+        )
+        usage = self._state.reported_usage
+        is_usage_reported = usage is not None
+        attrs: dict[str, str | int | float] = {
+            "gpu_proxy.llm.outcome": call_outcome.outcome,
+            "gen_ai.usage.is_reported": is_usage_reported,
+        }
+        if call_outcome.outcome in ("succeeded", "upstream_error") or is_usage_reported:
+            attrs["gen_ai.operation.name"] = span_spec.operation_name
+        if call_outcome.abort_reason is not None:
+            attrs["gpu_proxy.llm.abort_reason"] = call_outcome.abort_reason
+        if status_code is not None:
+            attrs["http.response.status_code"] = status_code
+        if self._state.response_model:
+            attrs["gen_ai.response.model"] = self._state.response_model
+
+        usage_attribution = self._build_usage_attribution(usage)
+        attrs.update(usage_attribution.attributes)
+        _add_speed_attributes(
+            attrs,
+            self._state,
+            end_monotonic,
+            usage,
+            usage_attribution.estimated_output_tokens,
+        )
+        if span.is_recording():
+            for key, value in attrs.items():
+                span.set_attribute(key, value)
+            if call_outcome.outcome == "upstream_error":
+                span.set_status(Status(StatusCode.ERROR, error_message or "upstream error"))
+
+        self._propagate_resolved_model()
+        span.end()
 
 
 class OpenAITokenStats(PluginBase):
@@ -107,8 +350,37 @@ class OpenAITokenStats(PluginBase):
         if parsed is None:
             return headers, body, path
 
-        state = _RequestState(api_format)
-        state.is_stream = parsed.get("stream", False)
+        raw_model = parsed.get("model")
+        request_model = (
+            raw_model
+            if isinstance(raw_model, str) and raw_model
+            else _UNKNOWN_MODEL
+        )
+        request_context = get_request_trace_context()
+        is_body_stream = bool(parsed.get("stream", False))
+        if request_context is not None and request_context.is_client_stream is not None:
+            is_client_stream = request_context.is_client_stream
+        else:
+            is_client_stream = is_body_stream
+            if request_context is not None:
+                request_context.is_client_stream = is_client_stream
+        leaf_service = (
+            self.service_config.name
+            if self.service_config is not None
+            else _UNKNOWN_MODEL
+        )
+        entry_service = (
+            request_context.entry_service if request_context is not None else leaf_service
+        )
+
+        state = _RequestState(
+            api_format,
+            request_model=request_model,
+            is_client_stream=is_client_stream,
+            entry_service=entry_service,
+            leaf_service=leaf_service,
+        )
+        state.is_stream = is_body_stream
         state.state_change_timestamp = time.time()
         try:
             state.request_toks = self._count_tokens(api_format.extract_prompt_text(parsed))
@@ -116,6 +388,13 @@ class OpenAITokenStats(PluginBase):
             _logger.error("Failed to count request tokens: %s", e)
             state.request_toks = 0
         self._requests[request_id] = state
+        attempt_context = get_attempt_trace_context()
+        if attempt_context is not None:
+            attempt_context.add_upstream_observer(
+                _UpstreamSpanObserver(
+                    state, request_context, attempt_context, self._count_tokens
+                )
+            )
         self._publish_stats()
 
         api_format.enable_streaming(parsed)
@@ -137,13 +416,16 @@ class OpenAITokenStats(PluginBase):
             headers["Content-Type"] = "application/json"
         return headers
 
-    def _extract_usage(self, api_format: OpenAIAPIFormat, parsed_json: dict) -> None:
+    def _extract_usage(
+        self, api_format: OpenAIAPIFormat, parsed_json: dict
+    ) -> TokenUsage | None:
         usage = api_format.extract_token_usage(parsed_json)
         if usage is not None:
             self._input_tokens += usage.input_tokens
             self._output_tokens += usage.output_tokens
             self._total_tokens += usage.total_tokens
             self._publish_stats()
+        return usage
     
     def _update_gen_tps(self) -> None:
         """Update the generating TPS stats."""
@@ -277,10 +559,19 @@ class OpenAITokenStats(PluginBase):
             try:
                 parsed_json = json.loads(data)
                 state.sse_events.append(parsed_json)
+                response_model = state.api_format.extract_response_model(parsed_json)
+                if response_model:
+                    state.response_model = response_model
                 for generated_text in state.api_format.extract_generated_texts(parsed_json):
                     self._gen_tps_chars += generated_text
                     has_delta = len(generated_text) > 0
-                self._extract_usage(state.api_format, parsed_json)
+                    if generated_text:
+                        if state.first_token_monotonic is None:
+                            state.first_token_monotonic = time.monotonic()
+                        state.generated_texts.append(generated_text)
+                usage = self._extract_usage(state.api_format, parsed_json)
+                if usage is not None:
+                    state.reported_usage = usage
             except json.JSONDecodeError:
                 continue
         

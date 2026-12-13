@@ -7,7 +7,34 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 from typing import Optional, TypedDict
 
-__all__ = ["ConfigError", "PluginConfig", "ProxyConfig", "ServiceConfig", "load_config"]
+__all__ = [
+    "ConfigError",
+    "PluginConfig",
+    "ProxyConfig",
+    "ServiceConfig",
+    "TelemetryConfig",
+    "load_config",
+]
+
+_DEFAULT_TELEMETRY_SERVICE_NAME = "gpu_proxy"
+_DEFAULT_TELEMETRY_ENVIRONMENT = "production"
+_DEFAULT_METRICS_EXPORT_INTERVAL_SECONDS = 30
+_MIN_METRICS_EXPORT_INTERVAL_SECONDS = 5
+_DEFAULT_EXPORT_TIMEOUT_SECONDS = 10
+_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5
+_MIN_TELEMETRY_TIMEOUT_SECONDS = 1
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """OpenTelemetry export configuration."""
+
+    endpoint: str
+    service_name: str = _DEFAULT_TELEMETRY_SERVICE_NAME
+    deployment_environment: str = _DEFAULT_TELEMETRY_ENVIRONMENT
+    metrics_export_interval_seconds: int = _DEFAULT_METRICS_EXPORT_INTERVAL_SECONDS
+    export_timeout_seconds: int = _DEFAULT_EXPORT_TIMEOUT_SECONDS
+    shutdown_timeout_seconds: int = _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
 
 
 class PluginConfig(TypedDict):
@@ -56,6 +83,7 @@ class ProxyConfig:
     services: dict[str, ServiceConfig] = field(default_factory=dict)
     hostname_map: dict[str, ServiceConfig] = field(default_factory=dict)
     plugins: list[PluginConfig] = field(default_factory=list)
+    telemetry: TelemetryConfig | None = None
 
 
 class ConfigError(Exception):
@@ -165,6 +193,7 @@ def load_config(path: str) -> ProxyConfig:
     )
 
     plugins = _parse_plugins(data.get("plugins", []))
+    telemetry = _parse_telemetry(data)
 
     return ProxyConfig(
         listen_port=top.listen_port,
@@ -180,6 +209,60 @@ def load_config(path: str) -> ProxyConfig:
         services=services,
         hostname_map=hostname_map,
         plugins=plugins,
+        telemetry=telemetry,
+    )
+
+
+def _require_non_empty_str(raw: dict, field_name: str, default: str) -> str:
+    value = raw.get(field_name, default)
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"telemetry.{field_name} must be a non-empty string")
+    return value.strip()
+
+
+def _require_int_at_least(raw: dict, field_name: str, default: int, minimum: int) -> int:
+    value = raw.get(field_name, default)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ConfigError(f"telemetry.{field_name} must be an integer")
+    if value < minimum:
+        raise ConfigError(f"telemetry.{field_name} must be >= {minimum}")
+    return value
+
+
+def _parse_telemetry(data: dict) -> TelemetryConfig | None:
+    """Validate and build the optional telemetry configuration."""
+    raw = data.get("telemetry")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("telemetry must be a mapping")
+    endpoint = raw.get("endpoint")
+    if not isinstance(endpoint, str) or not _is_valid_url(endpoint.strip()):
+        raise ConfigError(f"telemetry.endpoint is not a valid http(s) URL: {endpoint}")
+    return TelemetryConfig(
+        endpoint=endpoint.strip(),
+        service_name=_require_non_empty_str(raw, "service_name", _DEFAULT_TELEMETRY_SERVICE_NAME),
+        deployment_environment=_require_non_empty_str(
+            raw, "deployment_environment", _DEFAULT_TELEMETRY_ENVIRONMENT
+        ),
+        metrics_export_interval_seconds=_require_int_at_least(
+            raw,
+            "metrics_export_interval_seconds",
+            _DEFAULT_METRICS_EXPORT_INTERVAL_SECONDS,
+            _MIN_METRICS_EXPORT_INTERVAL_SECONDS,
+        ),
+        export_timeout_seconds=_require_int_at_least(
+            raw,
+            "export_timeout_seconds",
+            _DEFAULT_EXPORT_TIMEOUT_SECONDS,
+            _MIN_TELEMETRY_TIMEOUT_SECONDS,
+        ),
+        shutdown_timeout_seconds=_require_int_at_least(
+            raw,
+            "shutdown_timeout_seconds",
+            _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+            _MIN_TELEMETRY_TIMEOUT_SECONDS,
+        ),
     )
 
 

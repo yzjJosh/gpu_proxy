@@ -8,6 +8,15 @@ poll_interval: 5           # seconds between GPU polls
 listen_port: 8080         # proxy listen port
 dashboard_hostname: gpu-proxy.local
 
+# Optional OpenTelemetry export over OTLP/HTTP (omit or set null to disable)
+# telemetry:
+#   endpoint: "http://127.0.0.1:4318"     # required when telemetry block is present
+#   service_name: "gpu_proxy"             # optional, default "gpu_proxy"
+#   deployment_environment: "production"  # optional, default "production"
+#   metrics_export_interval_seconds: 30   # optional int >= 5, default 30
+#   export_timeout_seconds: 10            # optional int >= 1, default 10
+#   shutdown_timeout_seconds: 5           # optional int >= 1, default 5
+
 plugins:
   - name: "auth"
     type: "AuthPlugin"

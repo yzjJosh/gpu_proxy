@@ -106,6 +106,46 @@ class TestEventLoopWatchdogTimeout:
         assert "Event loop blocked" in warning
         assert "main thread stack" in warning
 
+    def test_on_stall_callback_invoked_with_timeout(self) -> None:
+        """Timeout invokes the optional on_stall callback with the configured timeout."""
+        received: list[float] = []
+        triggered = threading.Event()
+
+        def record_stall(timeout_s: float) -> None:
+            received.append(timeout_s)
+            triggered.set()
+
+        watchdog = EventLoopWatchdog(timeout=_SHORT_TIMEOUT_S, on_stall=record_stall)
+        watchdog.start()
+        try:
+            assert triggered.wait(timeout=1.0) is True
+        finally:
+            watchdog.stop()
+
+        assert received[0] == _SHORT_TIMEOUT_S
+
+    def test_on_stall_callback_exception_is_isolated(self) -> None:
+        """An exception inside on_stall does not kill the watchdog monitoring loop."""
+        calls: list[float] = []
+        second_stall = threading.Event()
+
+        def flaky_stall(timeout_s: float) -> None:
+            calls.append(timeout_s)
+            if len(calls) == 1:
+                raise RuntimeError("telemetry callback failed")
+            second_stall.set()
+
+        watchdog = EventLoopWatchdog(timeout=_SHORT_TIMEOUT_S, on_stall=flaky_stall)
+        watchdog.start()
+        try:
+            assert second_stall.wait(timeout=1.0) is True
+        finally:
+            watchdog.stop()
+
+        assert len(calls) >= 2
+        assert calls[0] == _SHORT_TIMEOUT_S
+        assert calls[1] == _SHORT_TIMEOUT_S
+
 
 class TestEventLoopWatchdogConcurrency:
     """Tests for concurrent ping/stop safety."""

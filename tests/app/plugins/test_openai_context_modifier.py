@@ -5,10 +5,12 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.config import ConfigError, load_config
 from app.plugins.openai_chat_modifier import OpenAIChatRequestModifier
 from app.plugins.openai_context_modifier import OpenAIContextModifier
+from app.telemetry.tracing import start_span, use_request_trace_context
 from tests.app.conftest import (
     CHAT_COMPLETIONS,
     CHAT_WIRE,
@@ -1763,3 +1765,201 @@ class TestApiParity:
         body = wire.request(_reasoning_conversation())
         _, result, _ = await plugin.on_request(1, {}, body, wire.path + suffix)
         assert result is body
+
+
+class TestContextModifierTelemetry:
+    """OpenAIContextModifier writes per-request deltas and turn advances onto the entry span."""
+
+    async def test_records_per_request_deltas_and_system_prompt_advance_on_entry_span(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Consecutive requests emit per-request deltas rather than cumulative totals."""
+        plugin = OpenAIContextModifier(
+            {
+                "preserve_thinking_tokens_from_previous_turns": 0,
+                "preserve_tool_calls_min_window_size": 1,
+                "preserve_tool_calls_max_window_size_ratio": 0.0,
+                "dedup_tool_calls_per_turn": True,
+                "repeat_system_prompt_min_window": 2,
+                "repeat_system_prompt_max_window_ratio": 0.0,
+            }
+        )
+        first_history = [
+            _system(SYSTEM_PROMPT),
+            _user("Turn 1"),
+            _assistant_calling(
+                _tool_call("t1", "search", SEARCH_FOO),
+                _tool_call("t2", "search", SEARCH_FOO),
+                reasoning="deep first reasoning trace",
+            ),
+            _tool_result("t1", LONG_TOOL_RESULT),
+            _tool_result("t2", LONG_TOOL_RESULT),
+            _user("Turn 2"),
+            _assistant("mid reply"),
+            _user("Turn 3"),
+        ]
+        with (
+            start_span("gpu_proxy.request") as span_one,
+            use_request_trace_context("llm", span_one),
+        ):
+            await _rewritten_messages(plugin, first_history)
+
+        second_history = [
+            _system(SYSTEM_PROMPT),
+            _user("Turn 1"),
+            _assistant("plain reply"),
+            _user("Turn 2"),
+            _assistant("second reply"),
+            _user("Turn 3"),
+            _assistant("third reply"),
+            _user("Turn 4"),
+            _assistant("fourth reply"),
+        ]
+        with (
+            start_span("gpu_proxy.request") as span_two,
+            use_request_trace_context("llm", span_two),
+        ):
+            await _rewritten_messages(plugin, second_history)
+
+        finished = span_exporter.get_finished_spans()
+        assert len(finished) == 2
+        first_attrs = finished[0].attributes
+        second_attrs = finished[1].attributes
+
+        assert first_attrs["gpu_proxy.context.reasoning_tokens_pruned"] > 0
+        assert first_attrs["gpu_proxy.context.tool_tokens_pruned"] > 0
+        assert first_attrs["gpu_proxy.context.tool_tokens_deduped"] > 0
+        assert first_attrs["gpu_proxy.context.system_prompt_turns_advanced"] == 2
+        assert first_attrs["gpu_proxy.context.chars_before"] > 0
+        assert 0 < first_attrs["gpu_proxy.context.chars_pruned"] < first_attrs["gpu_proxy.context.chars_before"]
+
+        assert second_attrs["gpu_proxy.context.reasoning_tokens_pruned"] == 0
+        assert second_attrs["gpu_proxy.context.tool_tokens_pruned"] == 0
+        assert second_attrs["gpu_proxy.context.tool_tokens_deduped"] == 0
+        assert second_attrs["gpu_proxy.context.system_prompt_turns_advanced"] == 0
+        assert second_attrs["gpu_proxy.context.chars_before"] > 0
+        assert second_attrs["gpu_proxy.context.chars_pruned"] == 0
+
+    async def test_ephemeral_conversation_without_user_message_records_reasoning_delta(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """A request with no user message still records pruned reasoning tokens."""
+        plugin = OpenAIContextModifier(
+            {"preserve_thinking_tokens_from_previous_turns": 0}
+        )
+        reasoning_text = "ephemeral thought chain"
+        messages = [_assistant("answer", reasoning=reasoning_text)]
+        with (
+            start_span("gpu_proxy.request") as span,
+            use_request_trace_context("llm", span),
+        ):
+            await _rewritten_messages(plugin, messages)
+
+        finished = span_exporter.get_finished_spans()
+        assert len(finished) == 1
+        attrs = finished[0].attributes
+        assert attrs["gpu_proxy.context.reasoning_tokens_pruned"] > 0
+        assert attrs["gpu_proxy.context.tool_tokens_pruned"] == 0
+        assert attrs["gpu_proxy.context.tool_tokens_deduped"] == 0
+        assert attrs["gpu_proxy.context.system_prompt_turns_advanced"] == 0
+        assert attrs["gpu_proxy.context.chars_before"] == len("answer") + len(reasoning_text)
+        assert attrs["gpu_proxy.context.chars_pruned"] == len(reasoning_text)
+
+    async def test_subsequent_system_prompt_advance_reports_turn_delta(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Each system prompt advance records only the turns moved on that request."""
+        plugin = OpenAIContextModifier(
+            {
+                "repeat_system_prompt_min_window": 2,
+                "repeat_system_prompt_max_window_ratio": 0.0,
+            }
+        )
+        published = _capture_ui(plugin)
+        turn_three = [_system(SYSTEM_PROMPT)] + _chat_turns(2) + [_user("u3")]
+        turn_four = [_system(SYSTEM_PROMPT)] + _chat_turns(3) + [_user("u4")]
+        turn_five = [_system(SYSTEM_PROMPT)] + _chat_turns(4) + [_user("u5")]
+
+        with (
+            start_span("gpu_proxy.request") as span_three,
+            use_request_trace_context("llm", span_three),
+        ):
+            await _rewritten_messages(plugin, turn_three)
+        with (
+            start_span("gpu_proxy.request") as span_four,
+            use_request_trace_context("llm", span_four),
+        ):
+            await _rewritten_messages(plugin, turn_four)
+        with (
+            start_span("gpu_proxy.request") as span_five,
+            use_request_trace_context("llm", span_five),
+        ):
+            await _rewritten_messages(plugin, turn_five)
+
+        finished = span_exporter.get_finished_spans()
+        assert [
+            span.attributes["gpu_proxy.context.system_prompt_turns_advanced"]
+            for span in finished
+        ] == [2, 0, 2]
+        assert [
+            span.attributes["gpu_proxy.context.chars_pruned"] for span in finished
+        ] == [0, 0, 0]
+        assert all(
+            span.attributes["gpu_proxy.context.chars_before"] > len(SYSTEM_PROMPT)
+            for span in finished
+        )
+        assert "system prompt advanced 4 turns" in published[-1][1]
+
+    async def test_chars_pruned_counts_list_content_reasoning_and_tool_arguments(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Character totals include list text parts, reasoning, and tool arguments without system prompt repeat distortion."""
+        plugin = OpenAIContextModifier(
+            {
+                "preserve_thinking_tokens_from_previous_turns": 0,
+                "preserve_tool_calls_min_window_size": 1,
+                "preserve_tool_calls_max_window_size_ratio": 0.0,
+                "repeat_system_prompt_min_window": 1,
+                "repeat_system_prompt_max_window_ratio": 0.0,
+            }
+        )
+        reasoning_text = "detailed reasoning trace"
+        long_arg = json.dumps({"query": "x" * 150})
+        multipart_user: _Message = {
+            "role": "user",
+            "content": [{"type": "text", "text": "part one"}, {"type": "text", "text": "part two"}],
+        }
+        history = [
+            _system(SYSTEM_PROMPT),
+            multipart_user,
+            _assistant_calling(_tool_call("t1", "search", long_arg), reasoning=reasoning_text),
+            _tool_result("t1", LONG_TOOL_RESULT),
+            _user("follow up"),
+        ]
+        with (
+            start_span("gpu_proxy.request") as span,
+            use_request_trace_context("llm", span),
+        ):
+            rewritten = await _rewritten_messages(plugin, history)
+
+        finished = span_exporter.get_finished_spans()
+        assert len(finished) == 1
+        attrs = finished[0].attributes
+        expected_before = (
+            len(SYSTEM_PROMPT)
+            + len("part one")
+            + len("part two")
+            + len(long_arg)
+            + len(reasoning_text)
+            + len(LONG_TOOL_RESULT)
+            + len("follow up")
+        )
+        truncated_arg = rewritten[2]["tool_calls"][0]["function"]["arguments"]
+        expected_pruned = (
+            len(reasoning_text)
+            + (len(long_arg) - len(truncated_arg))
+            + (len(LONG_TOOL_RESULT) - len("[tool result pruned]"))
+        )
+        assert attrs["gpu_proxy.context.system_prompt_turns_advanced"] == 1
+        assert attrs["gpu_proxy.context.chars_before"] == expected_before
+        assert attrs["gpu_proxy.context.chars_pruned"] == expected_pruned

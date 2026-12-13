@@ -17,6 +17,7 @@ from app.plugins.utils import (
     is_tool_call_excluded,
     parse_tool_call_exclusions,
 )
+from app.telemetry.tracing import set_request_span_attributes
 
 __all__ = ["OpenAIContextModifier"]
 
@@ -35,7 +36,6 @@ _TOOL_RESULT_PLACEHOLDER = "[tool result pruned]"
 _TRUNCATE_ARGS_AT = 100
 _TRUNCATE_ARGS_PLACEHOLDER = "..."
 _TRUNCATE_ARGS_TOTAL = _TRUNCATE_ARGS_AT + len(_TRUNCATE_ARGS_PLACEHOLDER)
-
 _MAX_STATE_ENTRIES = 20
 
 
@@ -227,17 +227,25 @@ class OpenAIContextModifier(PluginBase):
                         if content:
                             state.first_user_content = content[:60] + ("..." if len(content) > 60 else "")
                         break
+        chars_before = _count_messages_chars(messages)
         dedup_tokens = 0
         if self._should_dedup_tool_calls_per_turn:
             dedup_tokens = _dedup_tool_calls_per_turn(messages)
         if conv_id is not None and dedup_tokens > 0:
             state = self._get_state(conv_id)
             state.tokens_tool_deduped = dedup_tokens
+        reasoning_tokens_pruned = 0
         if self._preserve_thinking_turns != -1:
             reasoning_state = state if state else _ConversationState()
+            reasoning_before = reasoning_state.tokens_reasoning_pruned
             _prune_reasoning(messages, self._preserve_thinking_turns, reasoning_state)
+            reasoning_tokens_pruned = (
+                reasoning_state.tokens_reasoning_pruned - reasoning_before
+            )
+        tool_tokens_pruned = 0
         if self._tool_calls_min_window > 0 and conv_id is not None:
             state = self._get_state(conv_id)
+            tool_before = state.tokens_tool_pruned
             _prune_tool_calls_amortized(
                 messages,
                 self._tool_calls_min_window,
@@ -245,14 +253,27 @@ class OpenAIContextModifier(PluginBase):
                 state,
                 self._prune_exclusions,
             )
+            tool_tokens_pruned = state.tokens_tool_pruned - tool_before
+        chars_pruned = max(0, chars_before - _count_messages_chars(messages))
+        system_prompt_turns_advanced = 0
         if self._repeat_min_window > 0 and conv_id is not None:
             state = self._get_state(conv_id)
-            _repeat_system_prompt(
+            system_prompt_turns_advanced = _repeat_system_prompt(
                 messages,
                 self._repeat_min_window,
                 self._repeat_max_window_ratio,
                 state,
             )
+        set_request_span_attributes(
+            {
+                "gpu_proxy.context.reasoning_tokens_pruned": reasoning_tokens_pruned,
+                "gpu_proxy.context.tool_tokens_pruned": tool_tokens_pruned,
+                "gpu_proxy.context.tool_tokens_deduped": dedup_tokens,
+                "gpu_proxy.context.system_prompt_turns_advanced": system_prompt_turns_advanced,
+                "gpu_proxy.context.chars_before": chars_before,
+                "gpu_proxy.context.chars_pruned": chars_pruned,
+            }
+        )
         message_history.apply_to_request()
         new_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
         headers["Content-Length"] = str(len(new_body))
@@ -261,6 +282,41 @@ class OpenAIContextModifier(PluginBase):
         except Exception:
             pass
         return headers, new_body, path
+
+
+def _count_messages_chars(messages: list) -> int:
+    """Count total characters across message content, reasoning, and tool arguments."""
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        total += len(text)
+        for key in ("reasoning", "reasoning_content"):
+            reasoning = message.get(key)
+            if isinstance(reasoning, str):
+                total += len(reasoning)
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, dict):
+                    continue
+                function = tool_call.get("function")
+                arguments = (
+                    function.get("arguments")
+                    if isinstance(function, dict)
+                    else tool_call.get("arguments")
+                )
+                if isinstance(arguments, str):
+                    total += len(arguments)
+    return total
 
 
 def _prune_reasoning(messages: list, preserve_thinking_turns: int, state: _ConversationState) -> None:
@@ -501,7 +557,7 @@ def _find_last_user_index(messages: list) -> int:
 
 def _repeat_system_prompt(
     messages: list, min_window: int, max_window_ratio: float, state: _ConversationState
-) -> None:
+) -> int:
     """Repeat system prompt near recent turns to keep it close to active conversation.
 
     Args:
@@ -509,13 +565,16 @@ def _repeat_system_prompt(
         min_window: Never trigger repeat if within this many user turns from end.
         max_window_ratio: Max window = floor(total_turns * ratio) + min_window.
         state: Conversation state with system_prompt_index.
+
+    Returns:
+        Number of turns advanced on this request, or 0 when not advancing.
     """
     if min_window < 0:
-        return
+        return 0
     if not messages:
-        return
+        return 0
     if messages[0].get("role") != "system":
-        return
+        return 0
 
     # Pre-check: stale state reset
     if state.system_prompt_index >= len(messages) - 1:
@@ -524,7 +583,7 @@ def _repeat_system_prompt(
 
     original_system_content = messages[0].get("content", "")
     if not original_system_content.strip():
-        return
+        return 0
 
     total_turns = 0
     for msg in messages:
@@ -545,6 +604,8 @@ def _repeat_system_prompt(
             messages.insert(last_user_index, {"role": "system", "content": original_system_content})
             state.system_prompt_turns_advanced = total_turns - 1
             state.system_prompt_index = last_user_index
+            return distance - 1
     elif state.system_prompt_index > 0:
         # Re-apply: inject at tracked position
         messages.insert(state.system_prompt_index, {"role": "system", "content": original_system_content})
+    return 0

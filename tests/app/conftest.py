@@ -27,6 +27,9 @@ import pynvml
 import pytest
 from aiodocker.containers import DockerContainer
 from aiohttp import web
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.config import ProxyConfig, ServiceConfig
 from app.gpu_monitor import ContainerVRAM, GPUStatus
@@ -35,6 +38,8 @@ from app.plugins.openai_chat_modifier import OpenAIChatRequestModifier
 from app.plugins.openai_token_stats import OpenAITokenStats
 from app.responses import AbstractMutatingResponse
 from app.service_state import ServiceState
+from app.telemetry.metrics import register_metrics_instruments
+from app.telemetry.setup import init_telemetry, shutdown_telemetry
 from app.wait_queue import VRAMWaitQueue
 
 _SSE_DATA_PREFIX = b"data: "
@@ -1986,3 +1991,73 @@ def mock_subprocess_exec() -> Iterator[None]:
 
     with patch("asyncio.create_subprocess_exec", side_effect=_mock_create_subprocess_exec):
         yield
+
+
+# ── Telemetry helpers and fixtures ──
+
+
+def format_parent_span_id_hex(span: ReadableSpan) -> str:
+    """Return the 16-hex-character parent span id, or empty string for root spans."""
+    if span.parent is None:
+        return ""
+    return format(span.parent.span_id, "016x")
+
+
+def find_spans_by_name(exporter: InMemorySpanExporter, name: str) -> list[ReadableSpan]:
+    """Return finished spans matching the given span name."""
+    return [span for span in exporter.get_finished_spans() if span.name == name]
+
+
+def collect_metric_points(
+    reader: InMemoryMetricReader,
+) -> dict[str, list[tuple[dict[str, str], int | float]]]:
+    """Collect metric data points keyed by metric name from an in-memory reader."""
+    metrics_data = reader.get_metrics_data()
+    if metrics_data is None:
+        return {}
+    collected: dict[str, list[tuple[dict[str, str], int | float]]] = {}
+    for resource_metrics in metrics_data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                collected[metric.name] = [
+                    (dict(point.attributes or {}), point.value)
+                    for point in metric.data.data_points
+                ]
+    return collected
+
+
+@pytest.fixture
+async def span_exporter() -> AsyncIterator[InMemorySpanExporter]:
+    """Enable in-memory span capture for one test."""
+    exporter = InMemorySpanExporter()
+    init_telemetry(None, span_exporter=exporter)
+    try:
+        yield exporter
+    finally:
+        await shutdown_telemetry()
+
+
+@pytest.fixture
+async def metric_reader() -> AsyncIterator[InMemoryMetricReader]:
+    """Enable in-memory metric capture for one test."""
+    reader = InMemoryMetricReader()
+    init_telemetry(None, metric_reader=reader)
+    try:
+        yield reader
+    finally:
+        await shutdown_telemetry()
+
+
+@pytest.fixture
+async def telemetry_backends() -> (
+    AsyncIterator[tuple[InMemorySpanExporter, InMemoryMetricReader]]
+):
+    """Enable in-memory trace and metric capture with gauges registered."""
+    exporter = InMemorySpanExporter()
+    reader = InMemoryMetricReader()
+    init_telemetry(None, span_exporter=exporter, metric_reader=reader)
+    register_metrics_instruments()
+    try:
+        yield exporter, reader
+    finally:
+        await shutdown_telemetry()

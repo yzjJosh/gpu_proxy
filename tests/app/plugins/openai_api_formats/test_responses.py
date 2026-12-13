@@ -22,6 +22,7 @@ _UNNUMBERED_BACKEND_FIXTURES = ("llamacpp",)
 _INPUT_TOKENS = 384
 _OUTPUT_TOKENS = 55
 _TOTAL_TOKENS = 439
+_REASONING_TOKENS = 27
 
 # All Responses API SSE event types from the specification.
 _KNOWN_RESPONSES_EVENT_TYPES = frozenset({
@@ -1445,7 +1446,7 @@ class TestExtractTokenUsage:
         """Completed backend events report input, output, and total tokens."""
         terminal_event = parse_sse_payloads(_read_stream_fixture("vllm"))[-1]
         assert _RESPONSES_API_FORMAT.extract_token_usage(terminal_event) == TokenUsage(
-            _INPUT_TOKENS, _OUTPUT_TOKENS, _TOTAL_TOKENS
+            _INPUT_TOKENS, _OUTPUT_TOKENS, _TOTAL_TOKENS, _REASONING_TOKENS
         )
 
     @pytest.mark.parametrize("event_type", ["response.incomplete", "response.failed"])
@@ -2379,3 +2380,43 @@ def test_live_backend_conformance(
         "cut_points",
         str(_assert_retry_combiner_framing_for_every_item(raw_stream, final_output_items)),
     )
+
+
+class TestResponsesTelemetryExtraction:
+    """Responses format extracts reasoning tokens and response model names."""
+
+    def test_extract_token_usage_reads_output_reasoning_tokens(self) -> None:
+        """Terminal response events populate reasoning_tokens from output_tokens_details."""
+        prompt_tokens = 25
+        output_tokens = 40
+        total_tokens = 65
+        reasoning_tokens = 18
+        event = {
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": prompt_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": total_tokens,
+                    "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                }
+            },
+        }
+        assert _RESPONSES_API_FORMAT.extract_token_usage(event) == TokenUsage(
+            prompt_tokens, output_tokens, total_tokens, reasoning_tokens
+        )
+
+    @pytest.mark.parametrize(
+        "stream_event, expected_model",
+        [
+            ({"type": "response.completed", "response": {"model": "qwen3-coder"}}, "qwen3-coder"),
+            ({"type": "response.created", "model": "fallback-model"}, "fallback-model"),
+            ({"type": "response.completed", "response": {"model": ""}}, None),
+            ({"type": "response.output_text.delta", "delta": "hi"}, None),
+        ],
+    )
+    def test_extract_response_model(
+        self, stream_event: dict, expected_model: str | None
+    ) -> None:
+        """Model name is read from nested response.model with top-level fallback."""
+        assert _RESPONSES_API_FORMAT.extract_response_model(stream_event) == expected_model

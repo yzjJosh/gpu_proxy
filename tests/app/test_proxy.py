@@ -28,6 +28,9 @@ from aiohttp import (
     WSMsgType,
     web,
 )
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 
 from app.config import ProxyConfig, ServiceConfig
 from app.gpu_monitor import RealClock
@@ -55,7 +58,10 @@ from tests.app.conftest import (
     MutatorPlugin,
     PrepareTargetRecorder,
     UIPublisherPlugin,
+    collect_metric_points,
     extract_sse_field,
+    find_spans_by_name,
+    format_parent_span_id_hex,
     sse_delta_content,
     sse_done,
     sse_event,
@@ -3405,3 +3411,528 @@ class TestConcurrency:
         assert (await harness.routing("one"))["target"] == 2
         assert (await harness.routing("two"))["target"] == 1
         assert (await harness.routing("one"))["backup"] == 0
+
+
+_TRACE_ID_HEX = "0af7651916cd43dd8448eb211c80319c"
+_PARENT_SPAN_ID_HEX = "b7ad6b7169203331"
+_W3C_TRACEPARENT = f"00-{_TRACE_ID_HEX}-{_PARENT_SPAN_ID_HEX}-01"
+_TELEMETRY_CHAT_BODY = json.dumps(
+    {"model": "qwen-test", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+).encode()
+_TELEMETRY_PROMPT_TOKENS = 11
+_TELEMETRY_COMPLETION_TOKENS = 7
+_TELEMETRY_TOTAL_TOKENS = 18
+_EVICTION_CMD_SHORT_TIMEOUT = 0.15
+
+
+def _make_eviction_pair(
+    target_url: str, eviction_command: str, backup_url: str | None = None
+) -> list[ServiceConfig]:
+    """Build a high-priority requester and lower-priority evictable victim."""
+    high = replace(
+        make_service("high", target_url, priority=1, vram_budget=LARGE_SERVICE_VRAM),
+        gpu_routes=["/v1/infer"],
+        backup=backup_url,
+    )
+    low = replace(
+        make_service("low", target_url, priority=2, vram_budget=SMALL_SERVICE_VRAM),
+        gpu_routes=["/v1/infer"],
+        eviction_command=eviction_command,
+    )
+    return [high, low]
+
+
+class TestProxyTelemetry:
+    """End-to-end verification of proxy request, eviction, health, and metric telemetry."""
+
+    async def test_loopback_chain_emits_single_entry_span_and_skips_dashboard_and_unknown_host(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Internal loopback hops emit one entry gpu_proxy.request span with W3C parent and clean path."""
+        exporter, _ = telemetry_backends
+        port = free_port()
+        leaf = replace(make_service("leaf", target.url, priority=1), gpu_routes=["/v1/chat"])
+        wrapper = ServiceConfig(
+            name="wrapper",
+            priority=0,
+            vram_budget=0,
+            hostname="wrapper.local",
+            target=f"http://leaf.local:{port}",
+            container="",
+            external=True,
+        )
+        harness = await start_proxy(make_config([wrapper, leaf], port))
+        await harness.wait_for_poll()
+
+        reply = await harness.send(
+            "/v1/chat?api_key=secret",
+            "wrapper.local",
+            "POST",
+            b"{}",
+            headers={"traceparent": _W3C_TRACEPARENT},
+        )
+        assert reply.status == HTTP_OK
+        assert (await harness.send("/?format=json", DASHBOARD_HOST)).status == HTTP_OK
+        assert (await harness.send("/v1/chat", "unknown.local")).status == HTTP_NOT_FOUND
+
+        req_spans = find_spans_by_name(exporter, "gpu_proxy.request")
+        assert len(req_spans) == 1
+        span = req_spans[0]
+        attrs = span.attributes
+        assert span.kind == SpanKind.SERVER
+        assert format(span.context.trace_id, "032x") == _TRACE_ID_HEX
+        assert format_parent_span_id_hex(span) == _PARENT_SPAN_ID_HEX
+        assert attrs["gpu_proxy.service"] == "wrapper"
+        assert attrs["gpu_proxy.leaf_service"] == "leaf"
+        assert attrs["url.path"] == "/v1/chat"
+        assert attrs["http.response.status_code"] == HTTP_OK
+        assert attrs["gpu_proxy.route_target"] == "target"
+        assert attrs["gpu_proxy.gate_decision"] == "target"
+        assert attrs["gpu_proxy.queue_wait_ms"] >= 0.0
+        assert attrs["gpu_proxy.fallback_triggered"] is False
+        assert span.status.status_code == StatusCode.UNSET
+
+    async def test_non_gpu_route_bypass_omits_queue_wait_ms(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Non-GPU bypass routes omit gpu_proxy.queue_wait_ms and record bypass decision."""
+        exporter, _ = telemetry_backends
+        service = replace(make_service("llm", target.url), gpu_routes=["/v1/chat"])
+        harness = await start_proxy(make_config([service], free_port()))
+        await harness.wait_for_poll()
+
+        reply = await harness.send("/v1/models", "llm.local")
+        assert reply.status == HTTP_OK
+
+        req_spans = find_spans_by_name(exporter, "gpu_proxy.request")
+        assert len(req_spans) == 1
+        attrs = req_spans[0].attributes
+        assert attrs["gpu_proxy.gate_decision"] == "bypass"
+        assert attrs["gpu_proxy.gate_reason"] == "non_gpu_route"
+        assert attrs["gpu_proxy.route_target"] == "target"
+        assert "gpu_proxy.queue_wait_ms" not in attrs
+
+    async def test_external_passthrough_records_bypass_and_omits_local_gpu_attributes(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Pure external passthrough emits bypass decision and external_passthrough reason without local state."""
+        exporter, _ = telemetry_backends
+        ext_svc = ServiceConfig(
+            name="ext",
+            priority=0,
+            vram_budget=0,
+            hostname="ext.local",
+            target=target.url,
+            container="",
+            external=True,
+        )
+        harness = await start_proxy(make_config([ext_svc], free_port()))
+        await harness.wait_for_poll()
+
+        reply = await harness.send("/v1/chat/completions", "ext.local", "POST", b"{}")
+        assert reply.status == HTTP_OK
+
+        req_spans = find_spans_by_name(exporter, "gpu_proxy.request")
+        assert len(req_spans) == 1
+        attrs = req_spans[0].attributes
+        assert attrs["gpu_proxy.service"] == "ext"
+        assert attrs["gpu_proxy.leaf_service"] == "ext"
+        assert attrs["gpu_proxy.gate_decision"] == "bypass"
+        assert attrs["gpu_proxy.gate_reason"] == "external_passthrough"
+        assert attrs["gpu_proxy.route_target"] == "target"
+        assert "gpu_proxy.service_state_at_entry" not in attrs
+        assert "gpu_proxy.effective_remaining_vram_mib" not in attrs
+        assert "gpu_proxy.queue_wait_ms" not in attrs
+
+    async def test_llm_model_propagates_to_entry_request_span(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Response model from OpenAITokenStats propagates onto the entry request span."""
+        exporter, _ = telemetry_backends
+        service = replace(
+            make_service("chat", target.url),
+            gpu_routes=["/v1/chat/completions"],
+            plugins=["tokens"],
+        )
+        harness, _ = await start_with_plugins(
+            [service],
+            [plugin_entry("tokens", "OpenAITokenStats")],
+            [OpenAITokenStats],
+        )
+        await harness.wait_for_poll()
+        target.chunks = [
+            sse_event(
+                {
+                    "id": "m1",
+                    "model": "qwen3-32b-served",
+                    "choices": [{"delta": {"content": "hello"}}],
+                }
+            ),
+            sse_usage(
+                _TELEMETRY_PROMPT_TOKENS,
+                _TELEMETRY_COMPLETION_TOKENS,
+                _TELEMETRY_TOTAL_TOKENS,
+            ),
+            sse_done(),
+        ]
+
+        reply = await harness.send(
+            "/v1/chat/completions", "chat.local", "POST", _TELEMETRY_CHAT_BODY
+        )
+        assert reply.status == HTTP_OK
+
+        req_spans = find_spans_by_name(exporter, "gpu_proxy.request")
+        assert len(req_spans) == 1
+        assert req_spans[0].attributes["gpu_proxy.llm.model"] == "qwen3-32b-served"
+
+        gen_spans = find_spans_by_name(exporter, "gen_ai.chat")
+        assert len(gen_spans) == 1
+        assert gen_spans[0].attributes["gen_ai.response.model"] == "qwen3-32b-served"
+
+    async def test_direct_to_backup_sets_backup_upstream_role_and_omits_queue_wait(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        backup: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """An unhealthy service routes directly to backup with explicit backup upstream_role."""
+        exporter, _ = telemetry_backends
+        service = replace(
+            make_service("fim", target.url),
+            backup=backup.url,
+            gpu_routes=["/v1/chat/completions"],
+            health_check_command="/bin/false",
+            health_check_interval=1,
+            plugins=["tokens"],
+        )
+        harness, _ = await start_with_plugins(
+            [service],
+            [plugin_entry("tokens", "OpenAITokenStats")],
+            [OpenAITokenStats],
+        )
+        await harness.wait_for_health("fim", False)
+        backup.chunks = [
+            sse_delta_content("b1", "cpu answer"),
+            sse_usage(_TELEMETRY_PROMPT_TOKENS, _TELEMETRY_COMPLETION_TOKENS, _TELEMETRY_TOTAL_TOKENS),
+            sse_done(),
+        ]
+
+        reply = await harness.send(
+            "/v1/chat/completions", "fim.local", "POST", _TELEMETRY_CHAT_BODY
+        )
+        assert reply.status == HTTP_OK
+
+        req_spans = find_spans_by_name(exporter, "gpu_proxy.request")
+        assert len(req_spans) == 1
+        req_attrs = req_spans[0].attributes
+        assert req_attrs["gpu_proxy.gate_decision"] == "backup"
+        assert req_attrs["gpu_proxy.gate_reason"] == "unhealthy_service"
+        assert req_attrs["gpu_proxy.route_target"] == "backup"
+        assert req_attrs["gpu_proxy.llm.model"] == "qwen-test"
+        assert "gpu_proxy.queue_wait_ms" not in req_attrs
+
+        gen_spans = find_spans_by_name(exporter, "gen_ai.chat")
+        assert len(gen_spans) == 1
+        assert gen_spans[0].attributes["gpu_proxy.llm.upstream_role"] == "backup"
+        assert gen_spans[0].attributes["gpu_proxy.llm.outcome"] == "succeeded"
+
+    async def test_target_to_backup_failover_sets_fallback_and_emits_two_gen_ai_spans(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        backup: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Target 500 failover to backup sets fallback_triggered and emits target then backup spans."""
+        exporter, _ = telemetry_backends
+        service = replace(
+            make_service("ocr", target.url),
+            backup=backup.url,
+            gpu_routes=["/v1/chat/completions"],
+            plugins=["tokens"],
+        )
+        harness, _ = await start_with_plugins(
+            [service],
+            [plugin_entry("tokens", "OpenAITokenStats")],
+            [OpenAITokenStats],
+        )
+        await harness.wait_for_poll()
+        target.status = HTTP_INTERNAL_SERVER_ERROR
+        backup.chunks = [
+            sse_delta_content("b2", "fallback text"),
+            sse_usage(_TELEMETRY_PROMPT_TOKENS, _TELEMETRY_COMPLETION_TOKENS, _TELEMETRY_TOTAL_TOKENS),
+            sse_done(),
+        ]
+
+        reply = await harness.send(
+            "/v1/chat/completions", "ocr.local", "POST", _TELEMETRY_CHAT_BODY
+        )
+        assert reply.status == HTTP_OK
+
+        req_attrs = find_spans_by_name(exporter, "gpu_proxy.request")[0].attributes
+        assert req_attrs["gpu_proxy.fallback_triggered"] is True
+        assert req_attrs["gpu_proxy.route_target"] == "backup"
+
+        gen_spans = find_spans_by_name(exporter, "gen_ai.chat")
+        assert len(gen_spans) == 2
+        assert gen_spans[0].attributes["gpu_proxy.llm.upstream_role"] == "target"
+        assert gen_spans[0].attributes["gpu_proxy.llm.outcome"] == "upstream_error"
+        assert gen_spans[0].status.status_code == StatusCode.ERROR
+        assert gen_spans[1].attributes["gpu_proxy.llm.upstream_role"] == "backup"
+        assert gen_spans[1].attributes["gpu_proxy.llm.outcome"] == "succeeded"
+        assert gen_spans[1].status.status_code == StatusCode.UNSET
+
+    async def test_upstream_error_and_queue_timeout_and_client_disconnect_outcomes(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        backup: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Upstream 500, queue timeout to backup, and queued client cancel set exact span outcomes."""
+        exporter, _ = telemetry_backends
+        err_svc = replace(make_service("err", target.url, priority=1), gpu_routes=[])
+        queued_svc = replace(
+            make_service("queued", target.url, priority=2, vram_budget=LARGE_SERVICE_VRAM),
+            backup=backup.url,
+            gpu_routes=["/v1/infer"],
+        )
+        blocker = replace(
+            make_service("blocker", target.url, priority=3, vram_budget=SMALL_SERVICE_VRAM),
+            gpu_routes=["/v1/infer"],
+            eviction_command="/bin/sleep 0.25",
+        )
+        harness = await start_proxy(
+            make_config(
+                [err_svc, queued_svc, blocker],
+                free_port(),
+                wait_queue_timeout=IMPATIENT_QUEUE_WAIT,
+            )
+        )
+        harness.gpu.occupy({blocker.container: BLOCKING_LOAD_MIB})
+        await harness.wait_for_state("blocker", "warm")
+
+        target.status = HTTP_INTERNAL_SERVER_ERROR
+        assert (await harness.send("/v1/ping", "err.local")).status == HTTP_INTERNAL_SERVER_ERROR
+
+        timeout_reply = await harness.send("/v1/infer", "queued.local", "POST", b"{}")
+        assert timeout_reply.status == HTTP_OK
+        await wait_until(lambda: len(find_spans_by_name(exporter, "gpu_proxy.eviction")) >= 1)
+
+        # Cancel a queued request before the queue timeout fires.
+        cancel_svc = replace(
+            make_service("cancelable", target.url, priority=1, vram_budget=LARGE_SERVICE_VRAM),
+            gpu_routes=["/v1/infer"],
+        )
+        cancel_blocker = replace(
+            make_service("cblocker", target.url, priority=2, vram_budget=SMALL_SERVICE_VRAM),
+            gpu_routes=["/v1/infer"],
+            eviction_command="/bin/sleep 0.25",
+        )
+        cancel_harness = await start_proxy(
+            make_config(
+                [cancel_svc, cancel_blocker],
+                free_port(),
+                wait_queue_timeout=PATIENT_EVICTION,
+            )
+        )
+        cancel_harness.gpu.occupy({cancel_blocker.container: BLOCKING_LOAD_MIB})
+        await cancel_harness.wait_for_state("cblocker", "warm")
+        cancel_task = asyncio.create_task(
+            cancel_harness.send("/v1/infer", "cancelable.local", "POST", b"{}")
+        )
+        await wait_until(lambda: len(cancel_harness.proxy.wait_queue.entries) > 0)
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+        await wait_until(
+            lambda: any(
+                span.attributes.get("gpu_proxy.service") == "cancelable"
+                for span in find_spans_by_name(exporter, "gpu_proxy.request")
+            )
+        )
+        await wait_until(lambda: len(find_spans_by_name(exporter, "gpu_proxy.eviction")) >= 2)
+
+        by_service = {
+            span.attributes["gpu_proxy.service"]: span
+            for span in find_spans_by_name(exporter, "gpu_proxy.request")
+        }
+        assert by_service["err"].attributes["gpu_proxy.route_target"] == "error"
+        assert by_service["err"].attributes["http.response.status_code"] == HTTP_INTERNAL_SERVER_ERROR
+        assert by_service["err"].status.status_code == StatusCode.ERROR
+
+        assert by_service["queued"].attributes["gpu_proxy.gate_decision"] == "backup"
+        assert by_service["queued"].attributes["gpu_proxy.gate_reason"] == "timeout"
+        assert by_service["queued"].attributes["gpu_proxy.route_target"] == "backup"
+        assert by_service["queued"].attributes["gpu_proxy.queue_wait_ms"] > 0.0
+
+        cancel_attrs = by_service["cancelable"].attributes
+        assert cancel_attrs["gpu_proxy.is_cancelled"] is True
+        assert cancel_attrs["gpu_proxy.gate_decision"] == "cancelled"
+        assert cancel_attrs["gpu_proxy.gate_reason"] == "cancelled_in_queue"
+        assert "http.response.status_code" not in cancel_attrs
+
+    async def test_eviction_span_records_success_and_inherits_triggering_request_trace(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        tmp_path: Path,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """A successful eviction emits gpu_proxy.eviction as a child of the triggering request."""
+        exporter, _ = telemetry_backends
+        marker = tmp_path / "evicted"
+        services = _make_eviction_pair(target.url, f"/usr/bin/touch {marker}")
+        harness = await start_proxy(make_config(services, free_port()))
+        harness.gpu.occupy({"low-container": BLOCKING_LOAD_MIB})
+        harness.gpu.release_when_touched("low-container", marker)
+        await harness.wait_for_state("low", "warm")
+
+        reply = await harness.send("/v1/infer", "high.local", "POST", b"{}")
+        assert reply.status == HTTP_OK
+        await wait_until(lambda: len(find_spans_by_name(exporter, "gpu_proxy.eviction")) == 1)
+
+        req_span = find_spans_by_name(exporter, "gpu_proxy.request")[0]
+        evict_span = find_spans_by_name(exporter, "gpu_proxy.eviction")[0]
+        attrs = evict_span.attributes
+        assert evict_span.context.trace_id == req_span.context.trace_id
+        assert format_parent_span_id_hex(evict_span) == format(req_span.context.span_id, "016x")
+        assert attrs["gpu_proxy.eviction.victim_service"] == "low"
+        assert attrs["gpu_proxy.eviction.victim_container"] == "low-container"
+        assert attrs["gpu_proxy.eviction.victim_priority"] == 2
+        assert attrs["gpu_proxy.eviction.victim_vram_mib"] == BLOCKING_LOAD_MIB
+        assert attrs["gpu_proxy.eviction.trigger_service"] == "high"
+        assert attrs["gpu_proxy.eviction.trigger_priority"] == 1
+        assert attrs["gpu_proxy.eviction.is_drain_timeout"] is False
+        assert attrs["gpu_proxy.eviction.is_command_timeout"] is False
+        assert attrs["gpu_proxy.eviction.command_exit_code"] == 0
+        assert attrs["gpu_proxy.eviction.outcome"] == "succeeded"
+        assert evict_span.status.status_code == StatusCode.UNSET
+
+    @pytest.mark.parametrize(
+        "command, expected_outcome, expected_exit_code, is_timeout",
+        [
+            pytest.param("/bin/false", "command_failed", 1, False, id="command-failed"),
+            pytest.param("/bin/sleep 5", "command_timeout", None, True, id="command-timeout"),
+            pytest.param(
+                "/nonexistent-eviction-binary-xyz",
+                "command_error",
+                None,
+                False,
+                id="command-error",
+            ),
+        ],
+    )
+    async def test_eviction_span_omits_exit_code_when_returncode_is_none(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        backup: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+        command: str,
+        expected_outcome: str,
+        expected_exit_code: int | None,
+        is_timeout: bool,
+    ) -> None:
+        """Eviction failures record outcome and omit command_exit_code when returncode is None."""
+        exporter, _ = telemetry_backends
+        services = _make_eviction_pair(target.url, command, backup_url=backup.url)
+        harness = await start_proxy(
+            make_config(
+                services,
+                free_port(),
+                eviction_command_timeout=_EVICTION_CMD_SHORT_TIMEOUT,
+                wait_queue_timeout=BRIEF_QUEUE_WAIT,
+            )
+        )
+        harness.gpu.occupy({"low-container": BLOCKING_LOAD_MIB})
+        await harness.wait_for_state("low", "warm")
+
+        await harness.send("/v1/infer", "high.local", "POST", b"{}")
+        await wait_until(lambda: len(find_spans_by_name(exporter, "gpu_proxy.eviction")) == 1)
+
+        evict_span = find_spans_by_name(exporter, "gpu_proxy.eviction")[0]
+        attrs = evict_span.attributes
+        assert attrs["gpu_proxy.eviction.outcome"] == expected_outcome
+        assert attrs["gpu_proxy.eviction.is_command_timeout"] is is_timeout
+        assert evict_span.status.status_code == StatusCode.ERROR
+        if expected_exit_code is None:
+            assert "gpu_proxy.eviction.command_exit_code" not in attrs
+        else:
+            assert attrs["gpu_proxy.eviction.command_exit_code"] == expected_exit_code
+
+    async def test_health_transition_span_emitted_only_on_flips(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        tmp_path: Path,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Health checks emit gpu_proxy.health_transition only when health flips."""
+        exporter, _ = telemetry_backends
+        marker = tmp_path / "healthy"
+        marker.write_text("ok")
+        service = replace(
+            make_service("checked", target.url),
+            health_check_command=f"test -f {marker}",
+            health_check_interval=1,
+        )
+        harness = await start_proxy(make_config([service], free_port()))
+        await harness.wait_for_health("checked", True)
+        assert find_spans_by_name(exporter, "gpu_proxy.health_transition") == []
+
+        marker.unlink()
+        await harness.wait_for_health("checked", False)
+        unhealthy_spans = find_spans_by_name(exporter, "gpu_proxy.health_transition")
+        assert len(unhealthy_spans) == 1
+        assert unhealthy_spans[0].attributes["gpu_proxy.service"] == "checked"
+        assert unhealthy_spans[0].attributes["gpu_proxy.health.transition"] == "become_unhealthy"
+        assert unhealthy_spans[0].status.status_code == StatusCode.ERROR
+
+        marker.write_text("ok")
+        await harness.wait_for_health("checked", True)
+        all_spans = find_spans_by_name(exporter, "gpu_proxy.health_transition")
+        assert len(all_spans) == 2
+        assert all_spans[1].attributes["gpu_proxy.health.transition"] == "become_healthy"
+        assert all_spans[1].attributes["gpu_proxy.health.reason"] == "health_check_ok"
+        assert all_spans[1].status.status_code == StatusCode.UNSET
+
+    async def test_proxy_publishes_metrics_snapshot_with_unmanaged_container(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """GPU updates publish container VRAM metrics tagging unknown containers as unmanaged."""
+        _, reader = telemetry_backends
+        service = make_service("llm", target.url)
+        harness = await start_proxy(make_config([service], free_port()))
+        harness.gpu.occupy(
+            {
+                service.container: SMALL_LOAD_MIB,
+                "unmanaged-worker": OTHER_LOAD_MIB,
+            }
+        )
+        await harness.wait_for_state("llm", "warm")
+
+        by_name = collect_metric_points(reader)
+        assert by_name["gpu_proxy.gpu.poll_failed"] == [({}, 0)]
+        container_values = {
+            (attrs["container"], attrs["service"]): value
+            for attrs, value in by_name["gpu_proxy.container.vram_mib"]
+        }
+        assert container_values[(service.container, "llm")] == SMALL_LOAD_MIB
+        assert container_values[("unmanaged-worker", "unmanaged")] == OTHER_LOAD_MIB

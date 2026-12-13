@@ -14,6 +14,7 @@ from app.plugins.openai_api_formats.base import (
     StreamEventParser,
     TokenUsage,
     build_tool_call_update,
+    extract_reasoning_tokens,
 )
 from app.plugins.utils import SSEByteDecoder
 
@@ -1132,11 +1133,25 @@ class ResponsesAPIFormat(ConversationAPIFormat):
         usage = response.get("usage")
         if not isinstance(usage, dict):
             return None
+        reasoning_tokens = extract_reasoning_tokens(usage, "output_tokens_details")
         return TokenUsage(
             usage.get("input_tokens", 0),
             usage.get("output_tokens", 0),
             usage.get("total_tokens", 0),
+            reasoning_tokens,
         )
+
+    @override
+    def extract_response_model(self, stream_event: dict) -> str | None:
+        response = stream_event.get("response")
+        if isinstance(response, dict):
+            model = response.get("model")
+            if isinstance(model, str) and model:
+                return model
+        model = stream_event.get("model")
+        if isinstance(model, str) and model:
+            return model
+        return None
 
     @override
     def assemble_non_streaming_response(self, stream_events: list[dict]) -> bytes | None:

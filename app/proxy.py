@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable, Optional, TYPE_CHECKING
+from typing import Awaitable, Callable, NamedTuple, Optional, TYPE_CHECKING
 from aiohttp import (
     web,
     ClientSession,
@@ -17,6 +19,7 @@ from aiohttp import (
     TCPConnector,
     WSServerHandshakeError,
 )
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from yarl import URL
 
 from app.config import ProxyConfig, ServiceConfig
@@ -33,6 +36,24 @@ from app.eviction import EvictionLog, EvictionEventType
 from app.wait_queue import VRAMWaitQueue
 from app.budget import compute_effective_remaining, get_eviction_candidates
 from app.plugins.base import forward_handler, make_forward_guard
+from app.telemetry.metrics import (
+    ContainerMetricSnapshot,
+    MetricsSnapshot,
+    ServiceMetricSnapshot,
+    update_metrics_snapshot,
+)
+from app.telemetry.setup import is_enabled as is_telemetry_enabled
+from app.telemetry.tracing import (
+    RequestTraceContext,
+    get_attempt_trace_context,
+    get_request_trace_context,
+    record_exception,
+    set_current_span_attributes,
+    start_span,
+    use_attempt_trace_context,
+    use_extracted_trace_context,
+    use_request_trace_context,
+)
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
@@ -63,6 +84,83 @@ _HTTP_METHOD_NOT_ALLOWED = 405
 _HTTP_SERVICE_UNAVAILABLE = 503
 _HTTP_LOOP_DETECTED = 508
 _HTTP_INTERNAL_SERVER_ERROR = 500
+_MILLIS_PER_SECOND = 1000.0
+_UNMANAGED_CONTAINER_SERVICE = "unmanaged"
+
+
+class _ServiceDrainResult(NamedTuple):
+    drain_ms: float
+    is_timeout: bool
+
+
+class _EvictionCommandResult(NamedTuple):
+    command_ms: float
+    exit_code: int | None
+    is_timeout: bool
+    outcome: str
+
+
+def _get_current_attempt_index() -> int:
+    attempt_context = get_attempt_trace_context()
+    return attempt_context.attempt_index if attempt_context is not None else 0
+
+
+def _record_request_error_route() -> None:
+    request_context = get_request_trace_context()
+    if request_context is not None:
+        request_context.record_routing(_get_current_attempt_index(), route_target="error")
+
+
+def _finalize_request_span(
+    span: Span,
+    request_context: RequestTraceContext,
+    service_name: str,
+    response: AbstractMutatingResponse,
+    is_cancelled: bool,
+    unhandled_error: BaseException | None,
+) -> None:
+    status_code = (
+        response.status if response.prepared else request_context.explicit_status_code
+    )
+    attrs: dict[str, str | int | float] = {
+        "gpu_proxy.is_cancelled": is_cancelled,
+        "gpu_proxy.leaf_service": request_context.leaf_service or service_name,
+        "gpu_proxy.fallback_triggered": request_context.has_fallback_triggered,
+    }
+    if status_code is not None:
+        attrs["http.response.status_code"] = status_code
+    if request_context.route_target is not None:
+        attrs["gpu_proxy.route_target"] = request_context.route_target
+    if request_context.gate_decision is not None:
+        attrs["gpu_proxy.gate_decision"] = request_context.gate_decision
+    if request_context.gate_reason is not None:
+        attrs["gpu_proxy.gate_reason"] = request_context.gate_reason
+    if request_context.queue_wait_ms is not None:
+        attrs["gpu_proxy.queue_wait_ms"] = request_context.queue_wait_ms
+    if request_context.service_state_at_entry is not None:
+        attrs["gpu_proxy.service_state_at_entry"] = (
+            request_context.service_state_at_entry
+        )
+    if request_context.effective_remaining_vram_mib is not None:
+        attrs["gpu_proxy.effective_remaining_vram_mib"] = (
+            request_context.effective_remaining_vram_mib
+        )
+    if request_context.resolved_model is not None:
+        attrs["gpu_proxy.llm.model"] = request_context.resolved_model
+    if span.is_recording():
+        for key, value in attrs.items():
+            span.set_attribute(key, value)
+        is_server_error = (
+            status_code is not None and status_code >= _HTTP_INTERNAL_SERVER_ERROR
+        )
+        if (
+            unhandled_error is None
+            and not is_cancelled
+            and (is_server_error or request_context.route_target == "error")
+        ):
+            span.set_status(Status(StatusCode.ERROR))
+
+
 # Hop-by-hop headers not forwarded on responses
 _HOP_BY_HOP_HEADERS = frozenset(("transfer-encoding", "connection", "keep-alive"))
 # Framing headers not forwarded on requests.
@@ -204,6 +302,7 @@ class GpuPriorityProxy:
         redirect_host, is_self_loop = self._detect_loopback(target_url, host)
         if is_self_loop:
             _logger.warning("Self-loop detected for host %s", host)
+            _record_request_error_route()
             if commit_on_error:
                 await self._fail_immediately(
                     web_request,
@@ -261,6 +360,7 @@ class GpuPriorityProxy:
             self._app.router.add_static(
                 "/dashboard/assets", path=static_path, follow_symlinks=True
             )
+        self._publish_metrics_snapshot()
         _logger.info("Proxy started on port %d", self.config.listen_port)
 
     async def stop(self) -> None:
@@ -293,6 +393,69 @@ class GpuPriorityProxy:
         """
         await self.stop()
 
+    def _build_service_snapshots(self) -> tuple[ServiceMetricSnapshot, ...]:
+        return tuple(
+            ServiceMetricSnapshot(
+                service=name,
+                in_flight=self.service_states[name].in_flight,
+                is_healthy=self.service_states[name].is_healthy,
+            )
+            for name, service in self.config.services.items()
+            if not service.external
+        )
+
+    def _build_container_snapshots(
+        self, gpu: GPUStatus
+    ) -> tuple[ContainerMetricSnapshot, ...]:
+        local_containers: list[ContainerMetricSnapshot] = []
+        seen_containers: set[str] = set()
+        for name, service in self.config.services.items():
+            if service.external or not service.container or service.container in seen_containers:
+                continue
+            seen_containers.add(service.container)
+            vram_mib = gpu.containers.get(service.container, ContainerVRAM()).vram_mib
+            local_containers.append(
+                ContainerMetricSnapshot(
+                    container=service.container, service=name, vram_mib=vram_mib
+                )
+            )
+        for container_name, container_vram in gpu.containers.items():
+            if container_name not in seen_containers:
+                local_containers.append(
+                    ContainerMetricSnapshot(
+                        container=container_name,
+                        service=_UNMANAGED_CONTAINER_SERVICE,
+                        vram_mib=container_vram.vram_mib,
+                    )
+                )
+        return tuple(local_containers)
+
+    def _publish_metrics_snapshot(self) -> None:
+        if not is_telemetry_enabled():
+            return
+        gpu = self.gpu_status
+        effective_remaining = compute_effective_remaining(
+            gpu, self.config, self.service_states, self.wait_queue
+        )
+        vram_used_mib = max(0, gpu.total_vram_mib - gpu.available_vram_mib)
+        wait_entries = self.wait_queue.entries
+        snapshot = MetricsSnapshot(
+            is_poll_failed=gpu.poll_failed,
+            has_gpu_sample=gpu.last_updated is not None,
+            vram_used_mib=vram_used_mib,
+            vram_docker_mib=gpu.docker_vram_mib,
+            vram_system_mib=gpu.system_vram_mib,
+            vram_effective_remaining_mib=effective_remaining,
+            gpu_util_pct=gpu.gpu_util_pct,
+            temperature_c=gpu.temperature_c,
+            power_w=float(gpu.power_usage_w),
+            containers=self._build_container_snapshots(gpu),
+            services=self._build_service_snapshots(),
+            wait_queue_depth=len(wait_entries),
+            wait_queue_waiters=sum(entry.waiters for entry in wait_entries),
+        )
+        update_metrics_snapshot(snapshot)
+
     def _on_gpu_update(self, status: GPUStatus) -> None:
         """Callback from gpu_monitor after each poll.
 
@@ -302,6 +465,7 @@ class GpuPriorityProxy:
         self.gpu_status = status
         self._evaluate_state_transitions()
         self._schedule_dashboard_update()
+        self._publish_metrics_snapshot()
         if status.poll_failed:
             self.eviction_log.append(
                 EvictionEventType.gpu_poll_failed, "GPU poll failed"
@@ -401,6 +565,7 @@ class GpuPriorityProxy:
         """
         if recursion_depth > _MAX_INTERNAL_RECURSION_DEPTH:
             _logger.error("Max recursion depth reached for host %s", host)
+            _record_request_error_route()
             if commit_on_error:
                 await self._fail_immediately(
                     web_request,
@@ -422,6 +587,116 @@ class GpuPriorityProxy:
                 )
             return False
 
+        if recursion_depth == 0:
+            return await self._handle_entry_request(
+                service=service,
+                host=host,
+                path=path,
+                method=method,
+                web_request=web_request,
+                response=response,
+                headers=headers,
+                body=body,
+                commit_on_error=commit_on_error,
+            )
+
+        attempt_scope = (
+            use_attempt_trace_context(attempt_index=0)
+            if get_attempt_trace_context() is None
+            else nullcontext()
+        )
+        with attempt_scope:
+            return await self._dispatch_service_request(
+                service=service,
+                host=host,
+                path=path,
+                method=method,
+                web_request=web_request,
+                response=response,
+                headers=headers,
+                body=body,
+                recursion_depth=recursion_depth,
+                commit_on_error=commit_on_error,
+            )
+
+    def _build_entry_span_attributes(
+        self,
+        service: ServiceConfig,
+        path: str,
+        method: str,
+        headers: Optional[dict],
+    ) -> dict[str, str | int | float]:
+        return {
+            "gpu_proxy.service": service.name,
+            "http.request.method": method,
+            "url.path": urlparse(path).path,
+            "gpu_proxy.is_websocket": self.is_websocket_upgrade(headers),
+        }
+
+    async def _handle_entry_request(
+        self,
+        service: ServiceConfig,
+        host: str,
+        path: str,
+        method: str,
+        web_request: web.Request,
+        response: AbstractMutatingResponse,
+        headers: Optional[dict],
+        body: Optional[bytes],
+        commit_on_error: bool,
+    ) -> bool:
+        initial_attrs = self._build_entry_span_attributes(service, path, method, headers)
+        with (
+            use_extracted_trace_context(headers),
+            start_span("gpu_proxy.request", attributes=initial_attrs, kind=SpanKind.SERVER)
+            as request_span,
+            use_request_trace_context(service.name, request_span) as request_context,
+            use_attempt_trace_context(attempt_index=0),
+        ):
+            is_cancelled = False
+            unhandled_error: BaseException | None = None
+            try:
+                return await self._dispatch_service_request(
+                    service=service,
+                    host=host,
+                    path=path,
+                    method=method,
+                    web_request=web_request,
+                    response=response,
+                    headers=headers,
+                    body=body,
+                    recursion_depth=0,
+                    commit_on_error=commit_on_error,
+                )
+            except asyncio.CancelledError:
+                is_cancelled = True
+                raise
+            except Exception as exc:
+                unhandled_error = exc
+                raise
+            finally:
+                _finalize_request_span(
+                    request_span,
+                    request_context,
+                    service.name,
+                    response,
+                    is_cancelled,
+                    unhandled_error,
+                )
+
+    async def _dispatch_service_request(
+        self,
+        service: ServiceConfig,
+        host: str,
+        path: str,
+        method: str,
+        web_request: web.Request,
+        response: AbstractMutatingResponse,
+        headers: Optional[dict],
+        body: Optional[bytes],
+        recursion_depth: int,
+        commit_on_error: bool,
+    ) -> bool:
         # Run plugin pipeline on headers+body+path
         request_id = -1
         if self._plugin_manager:
@@ -493,10 +768,9 @@ class GpuPriorityProxy:
                         )
 
             return await do_forward(headers, body, path, web_request, response)
-        except:
-            if self._plugin_manager:
+        finally:
+            if self._plugin_manager and request_id >= 0:
                 self._plugin_manager.run_cancelled_pipeline(request_id, service.name)
-            raise
 
     async def _handle_dashboard_request(
         self,
@@ -667,8 +941,17 @@ class GpuPriorityProxy:
         state = self.service_states.get(service.name)
         is_ws = self.is_websocket_upgrade(headers)
         is_gpu = _is_gpu_route(service, path) and not service.external
+        request_context = get_request_trace_context()
+        attempt_index = _get_current_attempt_index()
 
         if state and state.state == ServiceStateEnum.unhealthy:
+            if request_context is not None:
+                self._record_service_admission(request_context, service, state)
+                request_context.record_routing(
+                    attempt_index,
+                    gate_decision="backup",
+                    gate_reason="unhealthy_service",
+                )
             self.eviction_log.append(EvictionEventType.target_unreachable, service.name)
             if service.backup:
                 return await self._handle_backup(
@@ -684,6 +967,7 @@ class GpuPriorityProxy:
                     recursion_depth,
                     commit_on_error=commit_on_error,
                 )
+            _record_request_error_route()
             if commit_on_error:
                 await self._fail_immediately(
                     web_request,
@@ -708,6 +992,25 @@ class GpuPriorityProxy:
                 request_id=request_id,
             )
         else:
+            if request_context is not None:
+                if not service.external:
+                    self._record_service_admission(request_context, service, state)
+                    request_context.record_routing(
+                        attempt_index,
+                        gate_decision="bypass",
+                        gate_reason="non_gpu_route",
+                    )
+                else:
+                    redirect_host, is_self_loop = self._detect_loopback(
+                        service.target, host
+                    )
+                    if redirect_host is None and not is_self_loop:
+                        request_context.record_admission(service.name)
+                        request_context.record_routing(
+                            attempt_index,
+                            gate_decision="bypass",
+                            gate_reason="external_passthrough",
+                        )
             await self._prepare_target(service, request_id, path)
             return await self._handle_passthrough(
                 service,
@@ -722,6 +1025,28 @@ class GpuPriorityProxy:
                 recursion_depth,
                 commit_on_error=commit_on_error,
             )
+
+    def _record_service_admission(
+        self,
+        request_context: RequestTraceContext,
+        service: ServiceConfig,
+        state: ServiceState | None,
+    ) -> None:
+        if service.external:
+            request_context.record_admission(service.name)
+            return
+        effective_remaining_vram_mib = compute_effective_remaining(
+            self.gpu_status,
+            self.config,
+            self.service_states,
+            self.wait_queue,
+            requesting_service_name=service.name,
+        )
+        request_context.record_admission(
+            service.name,
+            service_state_at_entry=state.state.value if state is not None else None,
+            effective_remaining_vram_mib=effective_remaining_vram_mib,
+        )
 
     async def _handle_gpu_request(
         self,
@@ -739,24 +1064,54 @@ class GpuPriorityProxy:
         request_id: int = -1,
     ) -> bool:
         state = self.service_states[service.name]
+        request_context = get_request_trace_context()
+        attempt_index = _get_current_attempt_index()
+        if request_context is not None:
+            self._record_service_admission(request_context, service, state)
 
-        entry = await self.wait_queue.enqueue(
-            service.name, self.gpu_status, self.config, self.service_states
-        )
-        if not entry.future.done():
-            # We should wait for a decision. Try eviction if necessary.
-            asyncio.ensure_future(
-                self._trigger_eviction(service)
-            ).add_done_callback(
-                lambda f: (
-                    _logger.error("Eviction failed: %s", f.exception(), exc_info=True)
-                    if f.exception()
-                    else None
-                )
+        queue_start = time.monotonic()
+        try:
+            entry = await self.wait_queue.enqueue(
+                service.name, self.gpu_status, self.config, self.service_states
             )
-        decision, reason = await self.wait_queue.wait(
-            entry, on_removed=self._trigger_queue_wake_up
-        )
+            self._publish_metrics_snapshot()
+            if not entry.future.done():
+                # We should wait for a decision. Try eviction if necessary.
+                asyncio.ensure_future(
+                    self._trigger_eviction(service)
+                ).add_done_callback(
+                    lambda f: (
+                        _logger.error("Eviction failed: %s", f.exception(), exc_info=True)
+                        if f.exception()
+                        else None
+                    )
+                )
+            decision, reason = await self.wait_queue.wait(
+                entry, on_removed=self._trigger_queue_wake_up
+            )
+        except asyncio.CancelledError:
+            if request_context is not None:
+                request_context.record_queue_wait(
+                    (time.monotonic() - queue_start) * _MILLIS_PER_SECOND
+                )
+                request_context.record_routing(
+                    attempt_index,
+                    gate_decision="cancelled",
+                    gate_reason="cancelled_in_queue",
+                )
+            self._publish_metrics_snapshot()
+            raise
+
+        if request_context is not None:
+            request_context.record_queue_wait(
+                (time.monotonic() - queue_start) * _MILLIS_PER_SECOND
+            )
+            request_context.record_routing(
+                attempt_index,
+                gate_decision=decision,
+                gate_reason=reason,
+            )
+        self._publish_metrics_snapshot()
 
         if decision == "target":
 
@@ -767,10 +1122,12 @@ class GpuPriorityProxy:
                 )
                 _logger.info("Routing %s to target: %s", service.name, reason)
                 self._evaluate_state_transitions()
+                self._publish_metrics_snapshot()
 
             def on_complete() -> None:
                 state.decrement_in_flight()
                 self._evaluate_state_transitions()
+                self._publish_metrics_snapshot()
 
             await self._prepare_target(service, request_id, path)
             return await self._handle_passthrough(
@@ -813,6 +1170,7 @@ class GpuPriorityProxy:
             )
         else:
             _logger.error("Unknown decision: %s", decision)
+            _record_request_error_route()
             if commit_on_error:
                 await self._fail_immediately(
                     web_request,
@@ -894,6 +1252,9 @@ class GpuPriorityProxy:
         """
         if response.prepared:
             return  # already prepared, no-op
+        request_context = get_request_trace_context()
+        if request_context is not None:
+            request_context.explicit_status_code = status
         response.set_status(status, reason=reason)
         try:
             await response.prepare(web_request)
@@ -917,6 +1278,7 @@ class GpuPriorityProxy:
         response: AbstractMutatingResponse,
         service_name: str = "",
         commit_on_error: bool = True,
+        upstream_role: str = "target",
     ) -> bool:
         """Proxy a request to the given URL using the passed response object."""
         loopback_result = await self._handle_loopback(
@@ -939,7 +1301,16 @@ class GpuPriorityProxy:
 
         actual_body = body if body else None
         session = self._get_session(service_name)
-        client_prepared = False
+        attempt_context = get_attempt_trace_context()
+        request_context = get_request_trace_context()
+        attempt_index = attempt_context.attempt_index if attempt_context is not None else 0
+        if attempt_context is not None:
+            attempt_context.notify_upstream_start(upstream_role)
+
+        is_client_prepared = False
+        upstream_status: int | None = None
+        upstream_error: str | None = None
+        is_cancelled = False
         try:
             async with session.request(
                 method,
@@ -947,6 +1318,7 @@ class GpuPriorityProxy:
                 headers=headers,
                 data=actual_body,
             ) as resp:
+                upstream_status = resp.status
                 response.set_status(resp.status, resp.reason)
                 # Copy response headers
                 for key, val in resp.headers.items():
@@ -957,6 +1329,7 @@ class GpuPriorityProxy:
                     response.headers[key] = val
 
                 if resp.status >= _HTTP_INTERNAL_SERVER_ERROR:
+                    upstream_error = f"HTTP {resp.status} {resp.reason}"
                     payload = await resp.read()
                     resp.close()
                     if commit_on_error:
@@ -964,17 +1337,27 @@ class GpuPriorityProxy:
                         await response.write(payload)
                         await response.write_eof()
                     _logger.error(f"Error: upstream server {url} responded status code {resp.status} and reason \"{resp.reason}\". Response body: {payload}.")
+                    if request_context is not None:
+                        request_context.record_routing(attempt_index, route_target="error")
                     return False
 
                 await response.prepare(web_request)
-                client_prepared = True
+                is_client_prepared = True
                 # iter_any() yields data as soon as it's available from upstream,
                 # which is essential for SSE streaming.
                 async for chunk in resp.content.iter_any():
                     await response.write(chunk)
                 await response.write_eof()
+                if request_context is not None:
+                    request_context.record_routing(attempt_index, route_target=upstream_role)
+        except asyncio.CancelledError:
+            is_cancelled = True
+            raise
         except Exception as e:
+            upstream_error = str(e)
             _logger.error("Error during http forwarding. URL: %s. Error: %s.", url, e)
+            if request_context is not None:
+                request_context.record_routing(attempt_index, route_target="error")
             if commit_on_error:
                 await self._fail_immediately(
                     web_request,
@@ -982,7 +1365,12 @@ class GpuPriorityProxy:
                     _HTTP_SERVICE_UNAVAILABLE,
                     str(e),
                 )
-        return client_prepared
+        finally:
+            if attempt_context is not None:
+                attempt_context.notify_upstream_end(
+                    upstream_status, upstream_error, is_cancelled
+                )
+        return is_client_prepared
 
     async def _relay_ws(
         self,
@@ -996,6 +1384,7 @@ class GpuPriorityProxy:
         recursion_depth: int,
         service_name: str = "",
         commit_on_error: bool = True,
+        upstream_role: str = "target",
     ) -> bool:
         """Proxy a WebSocket request to the given URL."""
         loopback_result = await self._handle_loopback(
@@ -1014,18 +1403,24 @@ class GpuPriorityProxy:
             return loopback_result
 
         session = self._get_session(service_name)
-        client_prepared = False
+        request_context = get_request_trace_context()
+        attempt_index = _get_current_attempt_index()
+        is_client_prepared = False
         url = url.rstrip("/") + path
         try:
             async with session.ws_connect(
                 url, headers=headers
             ) as ws_server:
                 await response.prepare(request)
-                client_prepared = True
+                is_client_prepared = True
+                if request_context is not None:
+                    request_context.record_routing(attempt_index, route_target=upstream_role)
                 await self._bidirectional_websocket_relay(response, ws_server)
                 if not response.closed:
                     await response.close()
         except WSServerHandshakeError as e:
+            if request_context is not None:
+                request_context.record_routing(attempt_index, route_target="error")
             if commit_on_error:
                 status_code = e.status
                 reason = e.message
@@ -1033,13 +1428,15 @@ class GpuPriorityProxy:
             return False
         except Exception as e:
             _logger.error("Error during ws relay. URL: %s. Error: %s.", url, e)
-            if client_prepared and not response.closed:
+            if not is_client_prepared and request_context is not None:
+                request_context.record_routing(attempt_index, route_target="error")
+            if is_client_prepared and not response.closed:
                 await response.close()
             elif commit_on_error:
                 await self._fail_immediately(
                     request, response, _HTTP_SERVICE_UNAVAILABLE, str(e)
                 )
-        return client_prepared
+        return is_client_prepared
 
     async def _attempt_forward(
         self,
@@ -1102,6 +1499,78 @@ class GpuPriorityProxy:
             if on_result:
                 on_result(result, err_msg, is_cancelled)
 
+    async def _fail_missing_target(
+        self,
+        web_request: web.Request,
+        response: AbstractMutatingResponse,
+        commit_on_error: bool,
+    ) -> None:
+        _record_request_error_route()
+        if commit_on_error:
+            await self._fail_immediately(
+                web_request,
+                response,
+                _HTTP_SERVICE_UNAVAILABLE,
+                "Service Unavailable",
+            )
+
+    @staticmethod
+    def _record_fallback_triggered() -> None:
+        request_context = get_request_trace_context()
+        if request_context is not None:
+            request_context.record_routing(
+                _get_current_attempt_index(), has_fallback_triggered=True
+            )
+
+    async def _forward_with_fallback(
+        self,
+        web_request: web.Request,
+        response: AbstractMutatingResponse,
+        target_url: Optional[str],
+        backup_url: Optional[str],
+        send_for_role: Callable[[str, bool, str], Awaitable[bool]],
+        on_target_attempt: Optional[Callable[[], None]],
+        on_target_result: Optional[Callable[[bool, Optional[str], bool], None]],
+        on_backup_attempt: Optional[Callable[[], None]],
+        on_backup_result: Optional[Callable[[bool, Optional[str], bool], None]],
+        commit_on_error: bool,
+        failure_action: str,
+        primary_role: str,
+        backup_role: str,
+    ) -> bool:
+        if target_url is None:
+            await self._fail_missing_target(web_request, response, commit_on_error)
+            return False
+
+        async def send_primary(url: str, commit: bool) -> bool:
+            return await send_for_role(url, commit, primary_role)
+
+        async def send_backup(url: str, commit: bool) -> bool:
+            return await send_for_role(url, commit, backup_role)
+
+        result = await self._attempt_forward(
+            target_url,
+            on_target_attempt,
+            on_target_result,
+            send_primary,
+            commit_on_error and backup_url is None,
+            failure_action,
+            web_request,
+        )
+        if result or response.prepared:
+            return result
+        if backup_url is not None:
+            self._record_fallback_triggered()
+        return await self._attempt_forward(
+            backup_url,
+            on_backup_attempt,
+            on_backup_result,
+            send_backup,
+            commit_on_error,
+            failure_action,
+            web_request,
+        )
+
     async def _forward_ws(
         self,
         host: str,
@@ -1119,20 +1588,11 @@ class GpuPriorityProxy:
         on_backup_result: Optional[Callable[[bool, Optional[str], bool], None]] = None,
         service_name: str = "",
         commit_on_error: bool = True,
+        primary_role: str = "target",
+        backup_role: str = "backup",
     ) -> bool:
         """Forward a WebSocket request to target_url, with optional fallback."""
-        if target_url is None:
-            if commit_on_error:
-                await self._fail_immediately(
-                    web_request,
-                    response,
-                    _HTTP_SERVICE_UNAVAILABLE,
-                    "Service Unavailable",
-                )
-            return False
-
-        async def relay(url: str, commit: bool) -> bool:
-            """Relay the WebSocket to one URL."""
+        async def relay_for_role(url: str, commit: bool, role: str) -> bool:
             return await self._relay_ws(
                 host,
                 path,
@@ -1144,27 +1604,23 @@ class GpuPriorityProxy:
                 recursion_depth,
                 service_name=service_name,
                 commit_on_error=commit,
+                upstream_role=role,
             )
 
-        result = await self._attempt_forward(
+        return await self._forward_with_fallback(
+            web_request,
+            response,
             target_url,
+            backup_url,
+            relay_for_role,
             on_target_attempt,
             on_target_result,
-            relay,
-            commit_on_error and backup_url is None,
-            "relay websocket",
-            web_request,
-        )
-        if result or response.prepared:
-            return result
-        return await self._attempt_forward(
-            backup_url,
             on_backup_attempt,
             on_backup_result,
-            relay,
             commit_on_error,
             "relay websocket",
-            web_request,
+            primary_role,
+            backup_role,
         )
 
     async def _forward_http(
@@ -1185,20 +1641,11 @@ class GpuPriorityProxy:
         on_backup_result: Optional[Callable[[bool, Optional[str], bool], None]] = None,
         service_name: str = "",
         commit_on_error: bool = True,
+        primary_role: str = "target",
+        backup_role: str = "backup",
     ) -> bool:
         """Forward an HTTP request to target_url, with optional fallback."""
-        if target_url is None:
-            if commit_on_error:
-                await self._fail_immediately(
-                    web_request,
-                    response,
-                    _HTTP_SERVICE_UNAVAILABLE,
-                    "Service Unavailable",
-                )
-            return False
-
-        async def send(url: str, commit: bool) -> bool:
-            """Send the HTTP request to one URL."""
+        async def send_for_role(url: str, commit: bool, role: str) -> bool:
             return await self._proxy_http_request(
                 url,
                 host,
@@ -1211,27 +1658,23 @@ class GpuPriorityProxy:
                 response,
                 service_name=service_name,
                 commit_on_error=commit,
+                upstream_role=role,
             )
 
-        result = await self._attempt_forward(
+        return await self._forward_with_fallback(
+            web_request,
+            response,
             target_url,
+            backup_url,
+            send_for_role,
             on_target_attempt,
             on_target_result,
-            send,
-            commit_on_error and backup_url is None,
-            "forward http request",
-            web_request,
-        )
-        if result or response.prepared:
-            return result
-        return await self._attempt_forward(
-            backup_url,
             on_backup_attempt,
             on_backup_result,
-            send,
             commit_on_error,
             "forward http request",
-            web_request,
+            primary_role,
+            backup_role,
         )
 
     async def _handle_passthrough(
@@ -1320,6 +1763,8 @@ class GpuPriorityProxy:
             on_backup_result=backup_result,
             service_name=service.name,
             commit_on_error=commit_on_error,
+            primary_role="target",
+            backup_role="backup",
         )
 
     async def _handle_backup(
@@ -1379,6 +1824,7 @@ class GpuPriorityProxy:
             on_target_result=backup_result,
             service_name=service.name,
             commit_on_error=commit_on_error,
+            primary_role="backup",
         )
 
     async def _forward_request(
@@ -1400,6 +1846,8 @@ class GpuPriorityProxy:
         on_backup_result: Optional[Callable[[bool, Optional[str], bool], None]] = None,
         service_name: str = "",
         commit_on_error: bool = True,
+        primary_role: str = "target",
+        backup_role: str = "backup",
     ) -> bool:
         """Forward request to target_url with optional fallback to backup_url."""
         if is_ws:
@@ -1419,6 +1867,8 @@ class GpuPriorityProxy:
                 on_backup_result,
                 service_name=service_name,
                 commit_on_error=commit_on_error,
+                primary_role=primary_role,
+                backup_role=backup_role,
             )
         else:
             return await self._forward_http(
@@ -1438,6 +1888,8 @@ class GpuPriorityProxy:
                 on_backup_result,
                 service_name=service_name,
                 commit_on_error=commit_on_error,
+                primary_role=primary_role,
+                backup_role=backup_role,
             )
 
     async def _bidirectional_websocket_relay(
@@ -1482,66 +1934,62 @@ class GpuPriorityProxy:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
-    async def _evict_single_service(
-        self,
-        svc: ServiceConfig,
-        st: ServiceState,
-        requesting_service: ServiceConfig,
-    ) -> None:
-        """Evict a single service: wait for in-flight drain, run eviction command."""
-        if st.state in (ServiceStateEnum.evicting, ServiceStateEnum.restarting):
-            # Already being evicted. Join the wait.
-            await st.eviction_complete.wait()
-            return
-
-        # Transition to evicting
-        st.transition(ServiceStateEnum.evicting)
-        self.eviction_log.append(
-            EvictionEventType.eviction_started,
-            svc.name,
-            f"evicted by {requesting_service.name} (priority {requesting_service.priority})",
-        )
-        _logger.info("Evicting %s for %s", svc.name, requesting_service.name)
-
-        # Wait for in_flight_zero or timeout
+    async def _drain_service_in_flight(
+        self, service: ServiceConfig, state: ServiceState
+    ) -> _ServiceDrainResult:
+        drain_start = time.monotonic()
+        is_drain_timeout = False
         try:
             await asyncio.wait_for(
-                st.in_flight_zero.wait(),
+                state.in_flight_zero.wait(),
                 timeout=self.config.eviction_timeout,
             )
             self.eviction_log.append(
-                EvictionEventType.eviction_completed, svc.name, "in_flight drained"
+                EvictionEventType.eviction_completed, service.name, "in_flight drained"
             )
         except asyncio.TimeoutError:
+            is_drain_timeout = True
             self.eviction_log.append(
                 EvictionEventType.eviction_timeout,
-                svc.name,
+                service.name,
                 f"eviction_timeout ({self.config.eviction_timeout}s) expired",
             )
+        drain_ms = (time.monotonic() - drain_start) * _MILLIS_PER_SECOND
+        return _ServiceDrainResult(drain_ms=drain_ms, is_timeout=is_drain_timeout)
 
-        # Run eviction command
-        cmd = svc.eviction_command.replace("{container}", svc.container)
-
+    async def _run_eviction_command(
+        self, service: ServiceConfig
+    ) -> _EvictionCommandResult:
+        command = service.eviction_command.replace("{container}", service.container)
+        command_start = time.monotonic()
+        command_exit_code: int | None = None
+        is_command_timeout = False
+        outcome = "command_error"
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd.split(),
+                *command.split(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             await asyncio.wait_for(
                 proc.communicate(), timeout=self.config.eviction_command_timeout
             )
+            command_exit_code = proc.returncode
             if proc.returncode == 0:
+                outcome = "succeeded"
                 self.eviction_log.append(
-                    EvictionEventType.eviction_command_completed, svc.name, cmd
+                    EvictionEventType.eviction_command_completed, service.name, command
                 )
             else:
+                outcome = "command_failed"
                 self.eviction_log.append(
                     EvictionEventType.eviction_command_failed,
-                    svc.name,
-                    f"{cmd} (exit_code={proc.returncode})",
+                    service.name,
+                    f"{command} (exit_code={proc.returncode})",
                 )
         except asyncio.TimeoutError:
+            is_command_timeout = True
+            outcome = "command_timeout"
             try:
                 proc.kill()
                 await proc.wait()
@@ -1549,29 +1997,100 @@ class GpuPriorityProxy:
                 pass
             self.eviction_log.append(
                 EvictionEventType.eviction_command_failed,
-                svc.name,
-                f"{cmd} (timeout after {self.config.eviction_command_timeout}s)",
+                service.name,
+                f"{command} (timeout after {self.config.eviction_command_timeout}s)",
             )
         except Exception as e:
+            outcome = "command_error"
+            record_exception(e)
             self.eviction_log.append(
-                EvictionEventType.eviction_command_failed, svc.name, f"{cmd} ({e})"
+                EvictionEventType.eviction_command_failed, service.name, f"{command} ({e})"
             )
+        command_ms = (time.monotonic() - command_start) * _MILLIS_PER_SECOND
+        return _EvictionCommandResult(
+            command_ms=command_ms,
+            exit_code=command_exit_code,
+            is_timeout=is_command_timeout,
+            outcome=outcome,
+        )
 
-        # Run health check after eviction.
-        await self._run_health_check(svc.name)
-        # Poll new GPU status after eviction.
+    def _build_eviction_span_attributes(
+        self, victim_service: ServiceConfig, requesting_service: ServiceConfig
+    ) -> dict[str, str | int | float]:
+        victim_vram_mib = self.gpu_status.containers.get(
+            victim_service.container, ContainerVRAM()
+        ).vram_mib
+        return {
+            "gpu_proxy.eviction.victim_service": victim_service.name,
+            "gpu_proxy.eviction.victim_container": victim_service.container,
+            "gpu_proxy.eviction.victim_priority": victim_service.priority,
+            "gpu_proxy.eviction.victim_vram_mib": victim_vram_mib,
+            "gpu_proxy.eviction.trigger_service": requesting_service.name,
+            "gpu_proxy.eviction.trigger_priority": requesting_service.priority,
+        }
+
+    @staticmethod
+    def _record_eviction_span_result(
+        eviction_span: Span,
+        drain_result: _ServiceDrainResult,
+        command_result: _EvictionCommandResult,
+    ) -> None:
+        result_attrs: dict[str, str | int | float] = {
+            "gpu_proxy.eviction.drain_ms": drain_result.drain_ms,
+            "gpu_proxy.eviction.is_drain_timeout": drain_result.is_timeout,
+            "gpu_proxy.eviction.command_ms": command_result.command_ms,
+            "gpu_proxy.eviction.is_command_timeout": command_result.is_timeout,
+            "gpu_proxy.eviction.outcome": command_result.outcome,
+        }
+        if command_result.exit_code is not None:
+            result_attrs["gpu_proxy.eviction.command_exit_code"] = (
+                command_result.exit_code
+            )
+        set_current_span_attributes(result_attrs)
+        if (
+            command_result.outcome != "succeeded"
+            and command_result.outcome != "command_error"
+        ):
+            eviction_span.set_status(Status(StatusCode.ERROR, command_result.outcome))
+
+    async def _finish_eviction_state(
+        self, service: ServiceConfig, state: ServiceState
+    ) -> None:
+        await self._run_health_check(service.name)
         if self._gpu_monitor:
             await self._gpu_monitor.poll_once()
-
-        # Transition to restarting
-        st.transition(ServiceStateEnum.restarting)
-        self.routing_stats[svc.name]["evictions"] += 1
-        # Trigger an immediate state evaluation.
+        state.transition(ServiceStateEnum.restarting)
+        self.routing_stats[service.name]["evictions"] += 1
         self._evaluate_state_transitions()
-        # Schedule a state transition after timeout.
-        self._schedule_state_evaluation(delay_seconds=svc.health_check_interval)
-        # Push dashboard change
+        self._schedule_state_evaluation(delay_seconds=service.health_check_interval)
         self._schedule_dashboard_update()
+        self._publish_metrics_snapshot()
+
+    async def _evict_single_service(
+        self,
+        svc: ServiceConfig,
+        st: ServiceState,
+        requesting_service: ServiceConfig,
+    ) -> None:
+        """Evict a single service to free GPU memory."""
+        if st.state in (ServiceStateEnum.evicting, ServiceStateEnum.restarting):
+            await st.eviction_complete.wait()
+            return
+
+        eviction_attrs = self._build_eviction_span_attributes(svc, requesting_service)
+        with start_span("gpu_proxy.eviction", attributes=eviction_attrs) as eviction_span:
+            st.transition(ServiceStateEnum.evicting)
+            self.eviction_log.append(
+                EvictionEventType.eviction_started,
+                svc.name,
+                f"evicted by {requesting_service.name} (priority {requesting_service.priority})",
+            )
+            _logger.info("Evicting %s for %s", svc.name, requesting_service.name)
+
+            drain_result = await self._drain_service_in_flight(svc, st)
+            command_result = await self._run_eviction_command(svc)
+            self._record_eviction_span_result(eviction_span, drain_result, command_result)
+            await self._finish_eviction_state(svc, st)
 
     async def _trigger_eviction(self, requesting_service: ServiceConfig) -> None:
         """Trigger eviction of lower-priority services to free VRAM.
@@ -1982,8 +2501,8 @@ class GpuPriorityProxy:
         """Schedule a state evaluation for all services."""
         if delay_seconds > 0:
             asyncio.get_running_loop().call_later(
-                delay=delay_seconds,
-                func=lambda: self._evaluate_state_transitions(),
+                delay_seconds,
+                self._evaluate_state_transitions,
             )
         else:
             raise ValueError("Invalid delay value. Must be greater than 0.")
@@ -2050,6 +2569,7 @@ class GpuPriorityProxy:
         if changed:
             self._trigger_queue_wake_up()
             self._schedule_dashboard_update()
+            self._publish_metrics_snapshot()
 
     def _mark_service_unhealthy(
         self, service_name: str, state: ServiceState, reason: str
@@ -2067,6 +2587,15 @@ class GpuPriorityProxy:
                 EvictionEventType.become_unhealthy, service_name, reason
             )
             state.is_healthy = False
+            with start_span(
+                "gpu_proxy.health_transition",
+                attributes={
+                    "gpu_proxy.service": service_name,
+                    "gpu_proxy.health.transition": "become_unhealthy",
+                    "gpu_proxy.health.reason": reason,
+                },
+            ) as transition_span:
+                transition_span.set_status(Status(StatusCode.ERROR, reason))
 
     async def _run_health_check(self, service_name: str) -> None:
         """Run a single health check iteration for a given service.
@@ -2104,6 +2633,15 @@ class GpuPriorityProxy:
                         self.eviction_log.append(
                             EvictionEventType.become_healthy, service_name
                         )
+                        with start_span(
+                            "gpu_proxy.health_transition",
+                            attributes={
+                                "gpu_proxy.service": service_name,
+                                "gpu_proxy.health.transition": "become_healthy",
+                                "gpu_proxy.health.reason": "health_check_ok",
+                            },
+                        ):
+                            pass
                     state.is_healthy = True
                 else:
                     self._mark_service_unhealthy(
@@ -2124,6 +2662,7 @@ class GpuPriorityProxy:
             self._mark_service_unhealthy(service_name, state, f"error {e}")
         self._evaluate_state_transitions()
         self._schedule_dashboard_update()
+        self._publish_metrics_snapshot()
 
     async def _health_check_loop(self, service_name: str) -> None:
         """Continuously monitor a service's health in the background.

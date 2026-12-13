@@ -1,18 +1,28 @@
 """Tests for the OpenAITokenStats plugin."""
 
+import asyncio
 import json
 import re
 
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 from tiktoken import get_encoding
 
+from app.config import ServiceConfig
 from app.plugins.openai_token_stats import OpenAITokenStats
+from app.telemetry.tracing import (
+    start_span,
+    use_attempt_trace_context,
+    use_request_trace_context,
+)
 from tests.app.conftest import (
     CHAT_WIRE,
     RESPONSES,
     RESPONSES_WIRE,
     PublishedPanels,
     Wire,
+    find_spans_by_name,
     parse_sse_payloads,
     responses_request,
     sse_delta_content,
@@ -32,6 +42,13 @@ _OTHER_REQUEST_ID = 2
 # A request the plugin was never told about, so it holds no state for it.
 _UNKNOWN_REQUEST_ID = 99
 _OK = 200
+_BAD_REQUEST = 400
+_BAD_GATEWAY = 502
+_LEAF_VRAM_MIB = 4096
+_REASONING_TOKENS = 7
+_PRE_DISPATCH_DELAY_S = 0.08
+_PRE_DISPATCH_MAX_TTFT_MS = 50.0
+_DECODE_DELAY_S = 0.015
 
 _PANEL_TITLE = "Token Usage"
 # A chat request body with nothing in it the plugin needs to count.
@@ -1015,3 +1032,292 @@ class TestGeneratingTransition:
         _, html = await _panel_after_chunks(plugin, published, sse_event({"choices": choices}))
         assert _stage_counts(html) == stages
         assert _tps(html, "current") == _tokens(_BURST)
+
+
+def _build_leaf_service_config(name: str = "llm-raw") -> ServiceConfig:
+    """Build a minimal local ServiceConfig for leaf OpenAITokenStats tests."""
+    return ServiceConfig(
+        name=name,
+        priority=1,
+        vram_budget=_LEAF_VRAM_MIB,
+        hostname=f"{name}.local",
+        target="http://127.0.0.1:8001",
+        container=name,
+    )
+
+
+class TestTokenStatsTelemetry:
+    """OpenAITokenStats emits dispatch-anchored gen_ai spans across outcomes and formats."""
+
+    async def test_dispatch_anchored_chat_span_excludes_pre_dispatch_queue_wait(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Span timing and TTFT start at notify_upstream_start, not on_request."""
+        plugin = OpenAITokenStats({}, _build_leaf_service_config("llm-raw"))
+        body = json.dumps(
+            {
+                "model": "requested-model",
+                "stream": False,
+                "messages": [{"role": "user", "content": "explain gravity"}],
+            }
+        ).encode()
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as request_span,
+            use_request_trace_context("llm-thinking", request_span) as request_context,
+            use_attempt_trace_context(attempt_index=0) as attempt_context,
+        ):
+            await _start(plugin, body=body, path=_CHAT_COMPLETIONS)
+            await asyncio.sleep(_PRE_DISPATCH_DELAY_S)
+
+            attempt_context.notify_upstream_start("target")
+            first_chunk = sse_event(
+                {
+                    "id": "c1",
+                    "model": "qwen3-32b-actual",
+                    "choices": [{"delta": {"content": "Gravity pulls "}}],
+                }
+            )
+            await _chunk(plugin, first_chunk, path=_CHAT_COMPLETIONS)
+            await asyncio.sleep(_DECODE_DELAY_S)
+            final_chunk = (
+                sse_event(
+                    {
+                        "id": "c1",
+                        "model": "qwen3-32b-actual",
+                        "choices": [{"delta": {"content": "masses together."}}],
+                    }
+                )
+                + sse_event(
+                    {
+                        "usage": {
+                            "prompt_tokens": _PROMPT_TOKENS,
+                            "completion_tokens": _COMPLETION_TOKENS,
+                            "total_tokens": _TOTAL_TOKENS,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": _REASONING_TOKENS
+                            },
+                        }
+                    }
+                )
+                + sse_done()
+            )
+            await _chunk(plugin, final_chunk, path=_CHAT_COMPLETIONS, is_final=True)
+            attempt_context.notify_upstream_end(_OK, None, False)
+
+            assert request_context.resolved_model == "qwen3-32b-actual"
+
+        gen_spans = find_spans_by_name(span_exporter, "gen_ai.chat")
+        assert len(gen_spans) == 1
+        span = gen_spans[0]
+        attrs = span.attributes
+        assert span.kind == SpanKind.CLIENT
+        assert span.status.status_code == StatusCode.UNSET
+        assert attrs["gen_ai.operation.name"] == "chat"
+        assert attrs["gen_ai.provider.name"] == "openai"
+        assert attrs["gen_ai.request.model"] == "requested-model"
+        assert attrs["gen_ai.response.model"] == "qwen3-32b-actual"
+        assert attrs["llm.caller"] == "llm-thinking"
+        assert attrs["gpu_proxy.service"] == "llm-thinking"
+        assert attrs["gpu_proxy.leaf_service"] == "llm-raw"
+        assert attrs["gpu_proxy.llm.upstream_role"] == "target"
+        assert attrs["gpu_proxy.llm.attempt_index"] == 0
+        assert attrs["gpu_proxy.llm.outcome"] == "succeeded"
+        assert attrs["gpu_proxy.llm.is_stream"] is False
+        assert attrs["gen_ai.usage.input_tokens"] == _PROMPT_TOKENS
+        assert attrs["gen_ai.usage.output_tokens"] == _COMPLETION_TOKENS
+        assert attrs["gen_ai.usage.reasoning.output_tokens"] == _REASONING_TOKENS
+        assert attrs["gen_ai.usage.total_tokens"] == _TOTAL_TOKENS
+        assert attrs["gen_ai.usage.is_reported"] is True
+        assert attrs["gpu_proxy.llm.ttft_ms"] < _PRE_DISPATCH_MAX_TTFT_MS
+        assert attrs["gpu_proxy.llm.prefill_tps"] > 0.0
+        assert attrs["gpu_proxy.llm.gen_tps"] > 0.0
+
+    async def test_pre_dispatch_rejection_emits_no_gen_ai_span(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Cancelling before notify_upstream_start emits zero gen_ai spans."""
+        plugin = OpenAITokenStats({}, _build_leaf_service_config("llm-raw"))
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
+            use_request_trace_context("llm-raw", req_span),
+            use_attempt_trace_context(attempt_index=0),
+        ):
+            await _start(plugin, body=b'{"model": "m", "messages": []}')
+            plugin.on_cancelled(_REQUEST_ID)
+
+        gen_spans = [
+            span
+            for span in span_exporter.get_finished_spans()
+            if span.name.startswith("gen_ai.")
+        ]
+        assert gen_spans == []
+
+    @pytest.mark.parametrize(
+        "path, body, reply, expected_span_name, expected_operation",
+        [
+            pytest.param(
+                _COMPLETIONS,
+                b'{"model": "fim-model", "prompt": "def add(a, b):"}',
+                sse_event({"model": "fim-backend", "choices": [{"text": " return a + b"}]})
+                + sse_usage(_PROMPT_TOKENS, _COMPLETION_TOKENS, _TOTAL_TOKENS)
+                + sse_done(),
+                "gen_ai.completions",
+                "text_completion",
+                id="legacy-completions",
+            ),
+            pytest.param(
+                RESPONSES,
+                responses_request("hello", stream=True),
+                RESPONSES_WIRE.attempt().start()
+                + RESPONSES_WIRE.attempt().content("world")
+                + sse_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "model": "resp-backend",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {
+                                "input_tokens": _PROMPT_TOKENS,
+                                "output_tokens": _COMPLETION_TOKENS,
+                                "total_tokens": _TOTAL_TOKENS,
+                                "output_tokens_details": {
+                                    "reasoning_tokens": _REASONING_TOKENS
+                                },
+                            },
+                        },
+                    }
+                ),
+                "gen_ai.responses",
+                "responses",
+                id="responses",
+            ),
+        ],
+    )
+    async def test_emits_correct_span_name_and_operation_for_completions_and_responses(
+        self,
+        span_exporter: InMemorySpanExporter,
+        path: str,
+        body: bytes,
+        reply: bytes,
+        expected_span_name: str,
+        expected_operation: str,
+    ) -> None:
+        """Legacy completions and Responses endpoints emit matching span names and operations."""
+        plugin = OpenAITokenStats({}, _build_leaf_service_config("leaf"))
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as request_span,
+            use_request_trace_context("entry", request_span),
+            use_attempt_trace_context(attempt_index=0) as attempt_context,
+        ):
+            await _start(plugin, body=body, path=path)
+            attempt_context.notify_upstream_start("target")
+            await _chunk(plugin, reply, path=path, is_final=True)
+            attempt_context.notify_upstream_end(_OK, None, False)
+
+        gen_spans = find_spans_by_name(span_exporter, expected_span_name)
+        assert len(gen_spans) == 1
+        attrs = gen_spans[0].attributes
+        assert attrs["gen_ai.operation.name"] == expected_operation
+        assert attrs["gen_ai.usage.is_reported"] is True
+        assert attrs["gen_ai.usage.total_tokens"] == _TOTAL_TOKENS
+
+    async def test_guard_rail_abort_and_client_cancel_omit_operation_when_usage_unreported(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Aborted or cancelled attempts without usage omit gen_ai.operation.name and estimate output."""
+        plugin = OpenAITokenStats({}, _build_leaf_service_config("llm-raw"))
+        body = b'{"model": "qwen", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
+            use_request_trace_context("llm", req_span),
+        ):
+            with use_attempt_trace_context(attempt_index=0) as abort_attempt_context:
+                await _start(plugin, body=body, request_id=_REQUEST_ID)
+                abort_attempt_context.notify_upstream_start("target")
+                await _chunk(
+                    plugin,
+                    sse_delta_content("1", "partial repeated text"),
+                    request_id=_REQUEST_ID,
+                )
+                abort_attempt_context.abort_reason = "loop_detection"
+                abort_attempt_context.notify_upstream_end(_OK, None, True)
+                plugin.on_cancelled(_REQUEST_ID)
+
+            with use_attempt_trace_context(attempt_index=1) as cancel_attempt_context:
+                await _start(plugin, body=body, request_id=_OTHER_REQUEST_ID)
+                cancel_attempt_context.notify_upstream_start("target")
+                cancel_attempt_context.notify_upstream_end(None, None, True)
+                plugin.on_cancelled(_OTHER_REQUEST_ID)
+
+        gen_spans = find_spans_by_name(span_exporter, "gen_ai.chat")
+        assert len(gen_spans) == 2
+        aborted_span, cancelled_span = gen_spans
+
+        assert aborted_span.attributes["gpu_proxy.llm.outcome"] == "aborted_guard_rail"
+        assert aborted_span.attributes["gpu_proxy.llm.abort_reason"] == "loop_detection"
+        assert aborted_span.attributes["gen_ai.usage.is_reported"] is False
+        assert aborted_span.attributes["gpu_proxy.llm.estimated_output_tokens"] > 0
+        assert "gen_ai.operation.name" not in aborted_span.attributes
+        assert aborted_span.status.status_code == StatusCode.UNSET
+
+        assert cancelled_span.attributes["gpu_proxy.llm.outcome"] == "cancelled_client"
+        assert "gpu_proxy.llm.abort_reason" not in cancelled_span.attributes
+        assert "gen_ai.operation.name" not in cancelled_span.attributes
+        assert cancelled_span.status.status_code == StatusCode.UNSET
+
+    async def test_target_to_backup_failover_and_client_4xx_outcomes(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Target 5xx followed by backup 2xx emits two sibling spans, and 4xx omits operation."""
+        plugin = OpenAITokenStats({}, _build_leaf_service_config("fim"))
+        body = b'{"model": "qwen", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as request_span,
+            use_request_trace_context("fim", request_span),
+            use_attempt_trace_context(attempt_index=0) as attempt_context,
+        ):
+            await _start(plugin, body=body, request_id=_REQUEST_ID)
+            attempt_context.notify_upstream_start("target")
+            attempt_context.notify_upstream_end(_BAD_GATEWAY, "HTTP 502 Bad Gateway", False)
+
+            attempt_context.notify_upstream_start("backup")
+            await _chunk(
+                plugin,
+                sse_delta_content("2", "ok")
+                + sse_usage(_PROMPT_TOKENS, _COMPLETION_TOKENS, _TOTAL_TOKENS)
+                + sse_done(),
+                request_id=_REQUEST_ID,
+                is_final=True,
+            )
+            attempt_context.notify_upstream_end(_OK, None, False)
+
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as second_request_span,
+            use_request_trace_context("fim", second_request_span),
+            use_attempt_trace_context(attempt_index=0) as client_error_attempt_context,
+        ):
+            await _start(plugin, body=body, request_id=_OTHER_REQUEST_ID)
+            client_error_attempt_context.notify_upstream_start("target")
+            client_error_attempt_context.notify_upstream_end(_BAD_REQUEST, None, False)
+            plugin.on_cancelled(_OTHER_REQUEST_ID)
+
+        gen_spans = find_spans_by_name(span_exporter, "gen_ai.chat")
+        assert len(gen_spans) == 3
+        failed_target, backup_ok, client_err = gen_spans
+
+        assert failed_target.attributes["gpu_proxy.llm.upstream_role"] == "target"
+        assert failed_target.attributes["gpu_proxy.llm.outcome"] == "upstream_error"
+        assert failed_target.attributes["gen_ai.operation.name"] == "chat"
+        assert failed_target.attributes["http.response.status_code"] == _BAD_GATEWAY
+        assert failed_target.status.status_code == StatusCode.ERROR
+
+        assert backup_ok.attributes["gpu_proxy.llm.upstream_role"] == "backup"
+        assert backup_ok.attributes["gpu_proxy.llm.outcome"] == "succeeded"
+        assert backup_ok.attributes["gen_ai.operation.name"] == "chat"
+        assert backup_ok.status.status_code == StatusCode.UNSET
+
+        assert client_err.attributes["gpu_proxy.llm.outcome"] == "client_error"
+        assert client_err.attributes["http.response.status_code"] == _BAD_REQUEST
+        assert "gen_ai.operation.name" not in client_err.attributes
+        assert client_err.status.status_code == StatusCode.UNSET

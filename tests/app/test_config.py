@@ -6,7 +6,13 @@ from textwrap import indent
 import pytest
 import yaml
 
-from app.config import ConfigError, ProxyConfig, ServiceConfig, load_config
+from app.config import (
+    ConfigError,
+    ProxyConfig,
+    ServiceConfig,
+    TelemetryConfig,
+    load_config,
+)
 
 _LISTEN_PORT = 8080
 _ALTERNATE_LISTEN_PORT = 9090
@@ -46,6 +52,14 @@ _HOSTLESS_URL = "http://"
 _NON_HTTP_URL = "ftp://127.0.0.1:8001"
 _DEFAULT_LOG_LEVEL = "INFO"
 _ALTERNATE_LOG_LEVEL = "DEBUG"
+_TELEMETRY_ENDPOINT = "http://127.0.0.1:4318"
+_DEFAULT_METRICS_INTERVAL_S = 30
+_CUSTOM_METRICS_INTERVAL_S = 15
+_TOO_SMALL_METRICS_INTERVAL_S = 4
+_DEFAULT_EXPORT_TIMEOUT_S = 10
+_CUSTOM_EXPORT_TIMEOUT_S = 20
+_DEFAULT_SHUTDOWN_TIMEOUT_S = 5
+_CUSTOM_SHUTDOWN_TIMEOUT_S = 8
 
 _DEFAULT_GPU_ROUTES: list[str] = ["/v1/completions"]
 
@@ -836,4 +850,129 @@ class TestFallbackOnError:
         service["fallback_on_error"] = bad_value
         document = _document(services={"svc1": service})
         with pytest.raises(ConfigError, match="fallback_on_error must be a boolean"):
+            _load(tmp_path, document)
+
+
+class TestTelemetryConfig:
+    """Loading and validating the optional telemetry section."""
+
+    def test_omitted_telemetry_defaults_to_none(self, tmp_path: Path) -> None:
+        """Leaving telemetry out disables telemetry by returning None."""
+        config = _load(tmp_path, _document())
+        assert config.telemetry is None
+
+    def test_null_telemetry_defaults_to_none(self, tmp_path: Path) -> None:
+        """Setting telemetry to null disables telemetry."""
+        document = _document()
+        document["telemetry"] = None
+        config = _load(tmp_path, document)
+        assert config.telemetry is None
+
+    def test_minimal_telemetry_applies_defaults(self, tmp_path: Path) -> None:
+        """A telemetry section with only endpoint applies default values."""
+        document = _document()
+        document["telemetry"] = {"endpoint": f"  {_TELEMETRY_ENDPOINT}  "}
+        config = _load(tmp_path, document)
+        assert config.telemetry == TelemetryConfig(
+            endpoint=_TELEMETRY_ENDPOINT,
+            service_name="gpu_proxy",
+            deployment_environment="production",
+            metrics_export_interval_seconds=_DEFAULT_METRICS_INTERVAL_S,
+            export_timeout_seconds=_DEFAULT_EXPORT_TIMEOUT_S,
+            shutdown_timeout_seconds=_DEFAULT_SHUTDOWN_TIMEOUT_S,
+        )
+
+    def test_custom_telemetry_fields_preserved_and_frozen(self, tmp_path: Path) -> None:
+        """Custom telemetry settings load cleanly and cannot be mutated."""
+        document = _document()
+        document["telemetry"] = {
+            "endpoint": "https://otel.example.com:4318",
+            "service_name": "  custom_proxy  ",
+            "deployment_environment": "  staging  ",
+            "metrics_export_interval_seconds": _CUSTOM_METRICS_INTERVAL_S,
+            "export_timeout_seconds": _CUSTOM_EXPORT_TIMEOUT_S,
+            "shutdown_timeout_seconds": _CUSTOM_SHUTDOWN_TIMEOUT_S,
+        }
+        config = _load(tmp_path, document)
+        assert config.telemetry == TelemetryConfig(
+            endpoint="https://otel.example.com:4318",
+            service_name="custom_proxy",
+            deployment_environment="staging",
+            metrics_export_interval_seconds=_CUSTOM_METRICS_INTERVAL_S,
+            export_timeout_seconds=_CUSTOM_EXPORT_TIMEOUT_S,
+            shutdown_timeout_seconds=_CUSTOM_SHUTDOWN_TIMEOUT_S,
+        )
+        with pytest.raises(AttributeError):
+            config.telemetry.service_name = "mutated"
+
+    @pytest.mark.parametrize("bad_section", ["http://127.0.0.1:4318", ["a"], 42])
+    def test_non_mapping_telemetry_rejected(
+        self, tmp_path: Path, bad_section: str | list | int
+    ) -> None:
+        """A telemetry section that is not a YAML mapping is rejected."""
+        document = _document()
+        document["telemetry"] = bad_section
+        with pytest.raises(ConfigError, match="telemetry must be a mapping"):
+            _load(tmp_path, document)
+
+    @pytest.mark.parametrize(
+        "bad_endpoint",
+        [None, "", "   ", _INVALID_URL, _HOSTLESS_URL, _NON_HTTP_URL, 4318],
+    )
+    def test_invalid_endpoint_rejected(
+        self, tmp_path: Path, bad_endpoint: str | int | None
+    ) -> None:
+        """An invalid or missing telemetry endpoint is rejected."""
+        document = _document()
+        document["telemetry"] = {} if bad_endpoint is None else {"endpoint": bad_endpoint}
+        with pytest.raises(ConfigError, match="telemetry.endpoint is not a valid"):
+            _load(tmp_path, document)
+
+    @pytest.mark.parametrize("field_name", ["service_name", "deployment_environment"])
+    @pytest.mark.parametrize("bad_value", ["", "   ", 123, True])
+    def test_invalid_telemetry_string_field_rejected(
+        self, tmp_path: Path, field_name: str, bad_value: str | int
+    ) -> None:
+        """Blank or non-string telemetry string fields are rejected."""
+        document = _document()
+        document["telemetry"] = {
+            "endpoint": _TELEMETRY_ENDPOINT,
+            field_name: bad_value,
+        }
+        with pytest.raises(
+            ConfigError, match=f"telemetry.{field_name} must be a non-empty string"
+        ):
+            _load(tmp_path, document)
+
+    @pytest.mark.parametrize(
+        "field_name, bad_value, expected_message",
+        [
+            ("metrics_export_interval_seconds", _TOO_SMALL_METRICS_INTERVAL_S, "must be >= 5"),
+            ("metrics_export_interval_seconds", 0, "must be >= 5"),
+            ("metrics_export_interval_seconds", True, "must be an integer"),
+            ("metrics_export_interval_seconds", "30", "must be an integer"),
+            ("export_timeout_seconds", 0, "must be >= 1"),
+            ("export_timeout_seconds", -1, "must be >= 1"),
+            ("export_timeout_seconds", False, "must be an integer"),
+            ("export_timeout_seconds", "10", "must be an integer"),
+            ("shutdown_timeout_seconds", 0, "must be >= 1"),
+            ("shutdown_timeout_seconds", -1, "must be >= 1"),
+            ("shutdown_timeout_seconds", True, "must be an integer"),
+            ("shutdown_timeout_seconds", "5", "must be an integer"),
+        ],
+    )
+    def test_invalid_telemetry_int_field_rejected(
+        self,
+        tmp_path: Path,
+        field_name: str,
+        bad_value: str | int,
+        expected_message: str,
+    ) -> None:
+        """Out-of-range or non-integer telemetry intervals and timeouts are rejected."""
+        document = _document()
+        document["telemetry"] = {
+            "endpoint": _TELEMETRY_ENDPOINT,
+            field_name: bad_value,
+        }
+        with pytest.raises(ConfigError, match=f"telemetry.{field_name} {expected_message}"):
             _load(tmp_path, document)

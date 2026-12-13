@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, AsyncMock
 
 import aiohttp.web as web
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
 
 from tests.app.conftest import (
     CHAT_WIRE,
@@ -35,6 +37,12 @@ from tests.app.conftest import (
 from app.config import ConfigError
 from app.plugins.openai_guard_rail import OpenAIGuardRail
 from app.responses import AbstractMutatingResponse
+from app.telemetry.tracing import (
+    AttemptTraceContext,
+    get_attempt_trace_context,
+    start_span,
+    use_request_trace_context,
+)
 
 logging.getLogger("plugins.openai_guard_rail").setLevel(logging.DEBUG)
 
@@ -4160,3 +4168,208 @@ class TestLoopDetectorBoundaryBehavior:
         written = await _drive(plugin, upstream.forward, _make_client_response())
         assert upstream.calls == 2
         assert extract_sse_field(written) == "a" * _FIRST_CHAR_TRIGGER_PREFIX_COUNT + "b"
+
+
+_TELEMETRY_LOOP_BLOCK = "repeat_block_" * 6
+
+
+class TestGuardRailTelemetry:
+    """OpenAIGuardRail records attempt contexts and guard-rail attributes on the entry span."""
+
+    async def test_clean_intercepted_request_emits_zero_retries_and_client_stream_flag(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """A clean intercepted non-streaming request emits retries=0 and omits trigger_reasons."""
+        plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 2})
+        upstream = _Upstream(CHAT_WIRE.reply("1", ("content", "clean answer")))
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as request_span,
+            use_request_trace_context("llm", request_span) as request_context,
+        ):
+            await _drive_result(
+                plugin,
+                upstream.forward,
+                _make_client_response(),
+                _request([_user_message("hello")], stream=False),
+            )
+            assert request_context.is_client_stream is False
+
+        finished = span_exporter.get_finished_spans()
+        assert len(finished) == 1
+        attrs = finished[0].attributes
+        assert attrs["gpu_proxy.guard_rail.retries"] == 0
+        assert attrs["gpu_proxy.guard_rail.loop_retries"] == 0
+        assert attrs["gpu_proxy.guard_rail.dup_tool_call_retries"] == 0
+        assert attrs["gpu_proxy.guard_rail.no_final_output_retries"] == 0
+        assert attrs["gpu_proxy.guard_rail.invalid_tool_call_retries"] == 0
+        assert attrs["gpu_proxy.guard_rail.resumption_hit"] is False
+        assert attrs["gpu_proxy.guard_rail.exhausted"] is False
+        assert "gpu_proxy.guard_rail.trigger_reasons" not in attrs
+
+    async def test_retry_creates_isolated_attempt_contexts_and_records_abort_reason(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Each retry runs in its own AttemptTraceContext and records abort_reason on cancel."""
+        plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 2})
+        seen_contexts: list[AttemptTraceContext] = []
+        replies = [
+            sse_content("1", _TELEMETRY_LOOP_BLOCK)
+            + sse_content("1", _TELEMETRY_LOOP_BLOCK)
+            + sse_done(),
+            CHAT_WIRE.reply("2", ("content", "recovered")),
+        ]
+
+        async def observing_forward(
+            _headers: dict[str, str],
+            _body: bytes,
+            _path: str,
+            web_request: web.Request,
+            response: AbstractMutatingResponse,
+        ) -> bool:
+            attempt_context = get_attempt_trace_context()
+            if attempt_context is None:
+                raise AssertionError("attempt context missing inside forward")
+            seen_contexts.append(attempt_context)
+            payload = replies[len(seen_contexts) - 1]
+            response.set_status(200, "OK")
+            await response.prepare(web_request)
+            await response.write(payload)
+            if len(seen_contexts) == 1:
+                await asyncio.sleep(1.0)
+            await response.write_eof()
+            return True
+
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
+            use_request_trace_context("llm", req_span),
+        ):
+            await _drive_result(plugin, observing_forward, _make_client_response())
+
+        assert len(seen_contexts) == 2
+        assert seen_contexts[0] is not seen_contexts[1]
+        assert seen_contexts[0].attempt_index == 0
+        assert seen_contexts[0].abort_reason == "loop_detection"
+        assert seen_contexts[1].attempt_index == 1
+        assert seen_contexts[1].abort_reason is None
+
+        attrs = span_exporter.get_finished_spans()[0].attributes
+        assert attrs["gpu_proxy.guard_rail.retries"] == 1
+        assert attrs["gpu_proxy.guard_rail.loop_retries"] == 1
+        assert attrs["gpu_proxy.guard_rail.trigger_reasons"] == "loop_detection"
+        assert attrs["gpu_proxy.guard_rail.exhausted"] is False
+
+    async def test_exhausted_retry_and_zero_max_retry_semantics(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Exhausted is True when retries reach max_retry_attempt > 0, and False when max is 0."""
+        loop_reply = (
+            sse_content("1", _TELEMETRY_LOOP_BLOCK)
+            + sse_content("1", _TELEMETRY_LOOP_BLOCK)
+            + sse_done()
+        )
+        exhausted_plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 1})
+        exhausted_upstream = _Upstream(loop_reply, CHAT_WIRE.reply("2", ("content", "final")))
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as span_one,
+            use_request_trace_context("llm", span_one),
+        ):
+            await _drive_result(
+                exhausted_plugin, exhausted_upstream.forward, _make_client_response()
+            )
+
+        zero_max_plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 0})
+        zero_max_upstream = _Upstream(loop_reply)
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as span_two,
+            use_request_trace_context("llm", span_two),
+        ):
+            await _drive_result(
+                zero_max_plugin, zero_max_upstream.forward, _make_client_response()
+            )
+
+        first_attrs, second_attrs = [
+            span.attributes for span in span_exporter.get_finished_spans()
+        ]
+        assert first_attrs["gpu_proxy.guard_rail.retries"] == 1
+        assert first_attrs["gpu_proxy.guard_rail.exhausted"] is True
+        assert second_attrs["gpu_proxy.guard_rail.retries"] == 0
+        assert second_attrs["gpu_proxy.guard_rail.exhausted"] is False
+
+    async def test_resumption_hit_reflects_whether_saved_state_mutated_request(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """resumption_hit is True when missing reasoning is restored from cached state."""
+        plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 1})
+        first_upstream = _Upstream(
+            sse_reasoning("1", "saved chain of thought")
+            + sse_tool_call("call_abc", "search", {"q": "gpu"})
+            + sse_finish_reason("1", "tool_calls")
+            + sse_done()
+        )
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as span_one,
+            use_request_trace_context("llm", span_one),
+        ):
+            await _drive_result(
+                plugin,
+                first_upstream.forward,
+                _make_client_response(),
+                _request([_user_message("find gpu")]),
+            )
+
+        followup_history = [
+            _user_message("find gpu"),
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": '{"q": "gpu"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_abc", "content": "rtx"},
+        ]
+        second_upstream = _Upstream(CHAT_WIRE.reply("2", ("content", "done")))
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as span_two,
+            use_request_trace_context("llm", span_two),
+        ):
+            await _drive_result(
+                plugin,
+                second_upstream.forward,
+                _make_client_response(),
+                _request(followup_history),
+            )
+
+        first_attrs, second_attrs = [
+            span.attributes for span in span_exporter.get_finished_spans()
+        ]
+        assert first_attrs["gpu_proxy.guard_rail.resumption_hit"] is False
+        assert second_attrs["gpu_proxy.guard_rail.resumption_hit"] is True
+
+    async def test_malformed_json_body_does_not_raise_unbound_local_error(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Malformed JSON raises JSONDecodeError."""
+        plugin = OpenAIGuardRail({"break_loops": True})
+        upstream = _Upstream(CHAT_WIRE.reply("1", ("content", "never reached")))
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
+            use_request_trace_context("llm", req_span),
+        ):
+            with pytest.raises(json.JSONDecodeError):
+                await plugin.handle_overridden_request(
+                    1,
+                    {},
+                    b"{malformed json",
+                    "/v1/chat/completions",
+                    _make_web_request(),
+                    upstream.forward,
+                    _make_client_response(),
+                )
+        assert [span.name for span in span_exporter.get_finished_spans()] == [
+            "gpu_proxy.request"
+        ]

@@ -4,9 +4,11 @@ import pytest
 
 from app.plugins.openai_api_formats.base import (
     OpenAIAPIFormat,
+    TokenUsage,
     build_tool_call_update,
     extract_chat_delta_reasoning,
     extract_chat_tool_call_fields,
+    extract_reasoning_tokens,
     find_api_format_by_exact_path,
     find_api_format_by_path_prefix,
     find_matching_path_prefix,
@@ -138,3 +140,29 @@ class TestFindAPIFormat:
         """A request path finds the first candidate prefix it starts with."""
         prefixes = ("/v1/embeddings", "/v1/rerank", "/v1/embeddings/x")
         assert find_matching_path_prefix(prefixes, request_path) == expected_prefix
+
+
+class TestExtractReasoningTokens:
+    """Reasoning token helper parses integer counts and ignores invalid types."""
+
+    @pytest.mark.parametrize(
+        "usage, details_key, expected",
+        [
+            ({"completion_tokens_details": {"reasoning_tokens": 17}}, "completion_tokens_details", 17),
+            ({"output_tokens_details": {"reasoning_tokens": 0}}, "output_tokens_details", 0),
+            ({"completion_tokens_details": {"reasoning_tokens": True}}, "completion_tokens_details", None),
+            ({"completion_tokens_details": {"reasoning_tokens": "17"}}, "completion_tokens_details", None),
+            ({"completion_tokens_details": None}, "completion_tokens_details", None),
+            ({}, "completion_tokens_details", None),
+        ],
+    )
+    def test_extract_reasoning_tokens(
+        self, usage: dict, details_key: str, expected: int | None
+    ) -> None:
+        """Valid integer reasoning token counts are extracted while booleans and missing fields return None."""
+        assert extract_reasoning_tokens(usage, details_key) == expected
+
+    def test_token_usage_defaults_reasoning_tokens_to_none(self) -> None:
+        """TokenUsage defaults reasoning_tokens to None when omitted."""
+        usage = TokenUsage(1, 2, 3)
+        assert usage.reasoning_tokens is None
