@@ -3423,6 +3423,8 @@ _TELEMETRY_PROMPT_TOKENS = 11
 _TELEMETRY_COMPLETION_TOKENS = 7
 _TELEMETRY_TOTAL_TOKENS = 18
 _EVICTION_CMD_SHORT_TIMEOUT = 0.15
+_DISCONNECT_FOLLOWUP_CHUNKS = 20
+_DISCONNECT_CHUNK_GAP_S = 0.05
 
 
 def _make_eviction_pair(
@@ -3600,6 +3602,94 @@ class TestProxyTelemetry:
         gen_spans = find_spans_by_name(exporter, "gen_ai.chat")
         assert len(gen_spans) == 1
         assert gen_spans[0].attributes["gen_ai.response.model"] == "qwen3-32b-served"
+
+    async def test_guarded_stream_client_disconnect_propagates_model_and_orders_spans(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        tmp_path: Path,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """Client disconnect mid-stream through guard rail closes gen_ai before request span."""
+        exporter, _ = telemetry_backends
+        port = free_port()
+        raw = replace(
+            make_service("raw", target.url),
+            plugins=["tokens"],
+            gpu_routes=["/v1/chat/completions"],
+        )
+        guarded = replace(
+            make_service("llm", f"http://raw.local:{port}"),
+            plugins=["guard"],
+            external=True,
+        )
+        config = make_config(
+            [guarded, raw],
+            port,
+            plugins=[
+                plugin_entry("guard", "OpenAIGuardRail"),
+                plugin_entry("tokens", "OpenAITokenStats"),
+            ],
+        )
+        manager = PluginManager(
+            str(tmp_path),
+            config,
+            test_plugins=[OpenAIGuardRail, OpenAITokenStats],
+        )
+        harness = await start_proxy(config, manager)
+        await harness.wait_for_poll()
+
+        first_chunk = sse_event(
+            {
+                "id": "m1",
+                "model": "qwen3-32b-served",
+                "choices": [{"delta": {"content": "hello"}}],
+            }
+        )
+        followup_chunk = sse_event(
+            {
+                "id": "m1",
+                "model": "qwen3-32b-served",
+                "choices": [{"delta": {"content": " more"}}],
+            }
+        )
+        target.chunks = (
+            [first_chunk]
+            + [followup_chunk] * _DISCONNECT_FOLLOWUP_CHUNKS
+            + [sse_done()]
+        )
+        target.chunk_gap = _DISCONNECT_CHUNK_GAP_S
+
+        async with harness.session.post(
+            f"{harness.base_url}/v1/chat/completions",
+            headers={"Host": "llm.local", "Content-Type": "application/json"},
+            data=json.dumps(
+                {
+                    "model": "requested-alias",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ).encode(),
+        ) as resp:
+            assert resp.status == HTTP_OK
+            first_bytes = await resp.content.readany()
+            assert b"hello" in first_bytes
+            resp.close()
+
+        await wait_until(
+            lambda: len(find_spans_by_name(exporter, "gpu_proxy.request")) == 1
+        )
+
+        req_spans = find_spans_by_name(exporter, "gpu_proxy.request")
+        gen_spans = find_spans_by_name(exporter, "gen_ai.chat")
+        assert len(req_spans) == 1
+        assert len(gen_spans) == 1
+        assert gen_spans[0].end_time > 0
+        assert gen_spans[0].end_time <= req_spans[0].end_time
+        assert req_spans[0].attributes["gpu_proxy.llm.model"] == "qwen3-32b-served"
+        assert req_spans[0].attributes["gpu_proxy.is_cancelled"] is True
+        assert gen_spans[0].attributes["gen_ai.response.model"] == "qwen3-32b-served"
+        assert gen_spans[0].attributes["gpu_proxy.llm.outcome"] == "cancelled_client"
 
     async def test_direct_to_backup_sets_backup_upstream_role_and_omits_queue_wait(
         self,

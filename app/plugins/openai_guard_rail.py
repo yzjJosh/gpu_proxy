@@ -1695,4 +1695,33 @@ class OpenAIGuardRail(PluginBase):
         finally:
             prep_task.cancel()
             forward_task.cancel(retry_reason_str)
+            await _drain_cancelled_tasks((prep_task, forward_task))
         return is_ok
+
+
+_FORWARD_CANCEL_TIMEOUT_SECONDS = 5.0
+
+
+async def _drain_cancelled_tasks(tasks: tuple[asyncio.Task, ...]) -> None:
+    """Wait briefly for cancelled tasks to finish and clear their exceptions."""
+    try:
+        pending_tasks = [task for task in tasks if not task.done()]
+        if pending_tasks:
+            _done, still_pending = await asyncio.wait(
+                pending_tasks, timeout=_FORWARD_CANCEL_TIMEOUT_SECONDS
+            )
+            if still_pending:
+                _logger.warning(
+                    "[OpenAIGuardRail] %s task(s) did not finish within %.1fs after cancellation",
+                    len(still_pending),
+                    _FORWARD_CANCEL_TIMEOUT_SECONDS,
+                )
+    finally:
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    _logger.debug(
+                        "[OpenAIGuardRail] Discarded background task exception during cleanup: %s",
+                        exc,
+                    )

@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import logging
 import multiprocessing
@@ -7,7 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Iterable, Optional
 from unittest.mock import MagicMock, AsyncMock
 
 import aiohttp.web as web
@@ -36,6 +37,7 @@ from tests.app.conftest import (
 )
 from app.config import ConfigError
 from app.plugins.openai_guard_rail import OpenAIGuardRail
+from app.plugins.openai_token_stats import OpenAITokenStats
 from app.responses import AbstractMutatingResponse
 from app.telemetry.tracing import (
     AttemptTraceContext,
@@ -4373,3 +4375,331 @@ class TestGuardRailTelemetry:
         assert [span.name for span in span_exporter.get_finished_spans()] == [
             "gpu_proxy.request"
         ]
+
+
+_CANCEL_DRAIN_UNWIND_DELAY_S = 0.02
+_CANCEL_DRAIN_SHORT_TIMEOUT_S = 0.05
+_CANCEL_DRAIN_BOUND_LIMIT_S = 1.0
+_CANCEL_DRAIN_HTTP_OK = 200
+_CANCEL_DRAIN_SERVED_MODEL = "qwen3-32b-served"
+
+
+def _cap_asyncio_wait_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    max_timeout_s: float,
+) -> list[float]:
+    """Limit finite timeouts passed to asyncio wait calls and record original values."""
+    real_wait = asyncio.wait
+    observed_timeouts: list[float] = []
+
+    async def bounded_wait(
+        fs: Iterable[asyncio.Task],
+        *,
+        timeout: float | None = None,
+        return_when: str = asyncio.ALL_COMPLETED,
+    ) -> tuple[set[asyncio.Task], set[asyncio.Task]]:
+        if timeout is not None:
+            observed_timeouts.append(timeout)
+            timeout = min(timeout, max_timeout_s)
+        return await real_wait(fs, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(asyncio, "wait", bounded_wait)
+    return observed_timeouts
+
+
+class TestGuardRailCancellationDrain:
+    """OpenAIGuardRail waits for cancelled forward tasks to unwind before returning."""
+
+    async def test_client_cancellation_drains_forward_and_finalizes_gen_ai_span_first(
+        self, span_exporter: InMemorySpanExporter
+    ) -> None:
+        """Client cancel waits for forward cleanup so gen_ai ends before request span."""
+        guard_rail = OpenAIGuardRail({})
+        token_stats = OpenAITokenStats({})
+        first_chunk_relayed = asyncio.Event()
+        hold_stream = asyncio.Event()
+        forward_unwound = asyncio.Event()
+
+        client_response = _make_client_response()
+
+        async def record_client_write(_chunk: bytes) -> None:
+            first_chunk_relayed.set()
+
+        client_response.write = AsyncMock(side_effect=record_client_write)
+
+        async def streaming_forward(
+            headers: dict[str, str],
+            body: bytes,
+            path: str,
+            web_request: web.Request,
+            response: AbstractMutatingResponse,
+        ) -> bool:
+            attempt_context = get_attempt_trace_context()
+            if attempt_context is None:
+                raise AssertionError("attempt context missing inside forward")
+            await token_stats.on_request(1, dict(headers), body, path)
+            attempt_context.notify_upstream_start("target")
+            is_cancelled = False
+            try:
+                response.set_status(_CANCEL_DRAIN_HTTP_OK, "OK")
+                await response.prepare(web_request)
+                chunk = sse_event(
+                    {
+                        "id": "c1",
+                        "model": _CANCEL_DRAIN_SERVED_MODEL,
+                        "choices": [{"delta": {"content": "hello"}}],
+                    }
+                )
+                mutated = await token_stats.on_response_chunk(
+                    1,
+                    dict(response.headers),
+                    chunk,
+                    path,
+                    _CANCEL_DRAIN_HTTP_OK,
+                    False,
+                )
+                await response.write(mutated)
+                await hold_stream.wait()
+                return True
+            except asyncio.CancelledError:
+                is_cancelled = True
+                raise
+            finally:
+                await asyncio.sleep(_CANCEL_DRAIN_UNWIND_DELAY_S)
+                attempt_context.notify_upstream_end(
+                    _CANCEL_DRAIN_HTTP_OK, None, is_cancelled
+                )
+                forward_unwound.set()
+
+        async def run_request() -> None:
+            with (
+                start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
+                use_request_trace_context("llm", req_span) as req_context,
+            ):
+                try:
+                    await _drive_result(
+                        guard_rail,
+                        streaming_forward,
+                        client_response,
+                        _request([_user_message("hello")]),
+                    )
+                finally:
+                    assert forward_unwound.is_set()
+                    assert req_context.resolved_model == _CANCEL_DRAIN_SERVED_MODEL
+
+        request_task = asyncio.create_task(run_request())
+        await asyncio.wait_for(
+            first_chunk_relayed.wait(), timeout=_CANCEL_DRAIN_BOUND_LIMIT_S
+        )
+        request_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request_task
+
+        finished = span_exporter.get_finished_spans()
+        assert [span.name for span in finished] == ["gen_ai.chat", "gpu_proxy.request"]
+        gen_span, req_span = finished
+        assert gen_span.end_time > 0
+        assert gen_span.end_time <= req_span.end_time
+        assert gen_span.attributes["gen_ai.response.model"] == _CANCEL_DRAIN_SERVED_MODEL
+        assert gen_span.attributes["gpu_proxy.llm.outcome"] == "cancelled_client"
+
+    async def test_retry_drains_first_attempt_before_starting_second_attempt(
+        self,
+    ) -> None:
+        """A guard rail retry finishes unwinding attempt zero before starting attempt one."""
+        plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 2})
+        event_log: list[str] = []
+        attempt_counter = 0
+        hold_first_attempt = asyncio.Event()
+
+        async def ordered_forward(
+            _headers: dict[str, str],
+            _body: bytes,
+            _path: str,
+            web_request: web.Request,
+            response: AbstractMutatingResponse,
+        ) -> bool:
+            nonlocal attempt_counter
+            attempt_index = attempt_counter
+            attempt_counter += 1
+            event_log.append(f"attempt_{attempt_index}_started")
+            try:
+                response.set_status(_CANCEL_DRAIN_HTTP_OK, "OK")
+                await response.prepare(web_request)
+                if attempt_index == 0:
+                    await response.write(
+                        sse_content("1", _TELEMETRY_LOOP_BLOCK)
+                        + sse_content("1", _TELEMETRY_LOOP_BLOCK)
+                    )
+                    await hold_first_attempt.wait()
+                else:
+                    await response.write(CHAT_WIRE.reply("2", ("content", "recovered")))
+                    await response.write_eof()
+                return True
+            finally:
+                if attempt_index == 0:
+                    await asyncio.sleep(_CANCEL_DRAIN_UNWIND_DELAY_S)
+                event_log.append(f"attempt_{attempt_index}_unwound")
+
+        written = await _drive(plugin, ordered_forward, _make_client_response())
+        assert event_log == [
+            "attempt_0_started",
+            "attempt_0_unwound",
+            "attempt_1_started",
+            "attempt_1_unwound",
+        ]
+        assert extract_sse_field(written).endswith("recovered")
+
+    @pytest.mark.parametrize(
+        "failure_mode",
+        ["retry_after_forward_failure", "cancel_during_unwind_failure"],
+    )
+    async def test_early_exit_retrieves_non_cancelled_forward_task_exception(
+        self, failure_mode: str
+    ) -> None:
+        """Early exit clears non-cancel exceptions on forward tasks without loop warnings."""
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        unhandled_contexts: list[dict] = []
+
+        def record_unhandled(
+            _loop: asyncio.AbstractEventLoop, context: dict
+        ) -> None:
+            unhandled_contexts.append(context)
+
+        loop.set_exception_handler(record_unhandled)
+        try:
+            if failure_mode == "retry_after_forward_failure":
+                plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 2})
+                attempt_counter = 0
+                failed_before_retry = False
+
+                async def failing_then_recovering_forward(
+                    _headers: dict[str, str],
+                    _body: bytes,
+                    _path: str,
+                    web_request: web.Request,
+                    response: AbstractMutatingResponse,
+                ) -> bool:
+                    nonlocal attempt_counter, failed_before_retry
+                    attempt_index = attempt_counter
+                    attempt_counter += 1
+                    response.set_status(_CANCEL_DRAIN_HTTP_OK, "OK")
+                    await response.prepare(web_request)
+                    if attempt_index == 0:
+                        await response.write(
+                            sse_content("1", _TELEMETRY_LOOP_BLOCK)
+                            + sse_content("1", _TELEMETRY_LOOP_BLOCK)
+                        )
+                        failed_before_retry = True
+                        raise RuntimeError("upstream failed before retry")
+                    await response.write(CHAT_WIRE.reply("2", ("content", "recovered")))
+                    await response.write_eof()
+                    return True
+
+                written = await _drive(
+                    plugin, failing_then_recovering_forward, _make_client_response()
+                )
+                assert failed_before_retry is True
+                assert extract_sse_field(written).endswith("recovered")
+            else:
+                plugin = OpenAIGuardRail({})
+                first_chunk_relayed = asyncio.Event()
+                hold_stream = asyncio.Event()
+                client_response = _make_client_response()
+
+                async def mark_written(_chunk: bytes) -> None:
+                    first_chunk_relayed.set()
+
+                client_response.write = AsyncMock(side_effect=mark_written)
+
+                async def unwind_failing_forward(
+                    _headers: dict[str, str],
+                    _body: bytes,
+                    _path: str,
+                    web_request: web.Request,
+                    response: AbstractMutatingResponse,
+                ) -> bool:
+                    response.set_status(_CANCEL_DRAIN_HTTP_OK, "OK")
+                    await response.prepare(web_request)
+                    await response.write(sse_content("1", "partial"))
+                    try:
+                        await hold_stream.wait()
+                    finally:
+                        raise RuntimeError("cleanup exploded")
+
+                request_task = asyncio.create_task(
+                    _drive_result(plugin, unwind_failing_forward, client_response)
+                )
+                await asyncio.wait_for(
+                    first_chunk_relayed.wait(), timeout=_CANCEL_DRAIN_BOUND_LIMIT_S
+                )
+                request_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request_task
+
+            gc.collect()
+            await asyncio.sleep(0)
+            gc.collect()
+            await asyncio.sleep(0)
+            assert unhandled_contexts == []
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+    async def test_stalled_forward_cancellation_is_bounded_by_drain_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A forward task that ignores cancellation does not hang guard rail cleanup."""
+        observed_timeouts = _cap_asyncio_wait_timeout(
+            monkeypatch, _CANCEL_DRAIN_SHORT_TIMEOUT_S
+        )
+        plugin = OpenAIGuardRail({})
+        first_chunk_relayed = asyncio.Event()
+        release_stalled_forward = asyncio.Event()
+        stalled_forward_finished = asyncio.Event()
+        client_response = _make_client_response()
+
+        async def mark_written(_chunk: bytes) -> None:
+            first_chunk_relayed.set()
+
+        client_response.write = AsyncMock(side_effect=mark_written)
+
+        async def stalled_forward(
+            _headers: dict[str, str],
+            _body: bytes,
+            _path: str,
+            web_request: web.Request,
+            response: AbstractMutatingResponse,
+        ) -> bool:
+            try:
+                response.set_status(_CANCEL_DRAIN_HTTP_OK, "OK")
+                await response.prepare(web_request)
+                await response.write(sse_content("1", "hello"))
+                try:
+                    await release_stalled_forward.wait()
+                except asyncio.CancelledError:
+                    await release_stalled_forward.wait()
+                return True
+            finally:
+                stalled_forward_finished.set()
+
+        request_task = asyncio.create_task(
+            _drive_result(plugin, stalled_forward, client_response)
+        )
+        try:
+            await asyncio.wait_for(
+                first_chunk_relayed.wait(), timeout=_CANCEL_DRAIN_BOUND_LIMIT_S
+            )
+            started = time.monotonic()
+            request_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request_task
+            elapsed = time.monotonic() - started
+            assert elapsed < _CANCEL_DRAIN_BOUND_LIMIT_S
+            assert len(observed_timeouts) >= 1
+            assert all(timeout > 0 for timeout in observed_timeouts)
+        finally:
+            release_stalled_forward.set()
+            await asyncio.wait_for(
+                stalled_forward_finished.wait(), timeout=_CANCEL_DRAIN_BOUND_LIMIT_S
+            )
