@@ -6,6 +6,8 @@ import logging
 import time
 import math
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import BoundedSemaphore
 from typing import Callable, NamedTuple, override
 
 from opentelemetry import trace
@@ -44,6 +46,9 @@ _MIN_DECODE_DURATION_SECONDS = 0.001
 _HTTP_CLIENT_ERROR_MIN = 400
 _HTTP_INTERNAL_SERVER_ERROR = 500
 _UNKNOWN_MODEL = "unknown"
+_MAX_PENDING_PROMPT_COUNTS = 8
+_PROMPT_TOKEN_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prompt-tokens")
+_PROMPT_TOKEN_SLOTS = BoundedSemaphore(_MAX_PENDING_PROMPT_COUNTS)
 
 
 class _GenAISpanSpec(NamedTuple):
@@ -88,7 +93,7 @@ class _RequestState:
         self.buffer: bytearray = bytearray()
         self.sse_events: list[dict] = []
         self.decoder: SSEByteDecoder = SSEByteDecoder()
-        self.request_toks: int = 0
+        self.prompt_token_count: Future[int] | None = None
         self.api_format: OpenAIAPIFormat = api_format
         self.request_model: str = request_model
         self.is_client_stream: bool = is_client_stream
@@ -112,6 +117,18 @@ class _RequestState:
         self.generated_texts.clear()
         self.reported_usage = None
         self.response_model = None
+
+
+def _read_prompt_token_count(prompt_token_count: Future[int] | None) -> int | None:
+    """Read a finished prompt token count."""
+    if prompt_token_count is None or not prompt_token_count.done() or prompt_token_count.cancelled():
+        return None
+    return prompt_token_count.result()
+
+
+def _release_prompt_token_slot(_prompt_token_count: Future[int]) -> None:
+    """Free a slot after a prompt count finishes."""
+    _PROMPT_TOKEN_SLOTS.release()
 
 
 def _classify_llm_outcome(
@@ -142,6 +159,9 @@ def _add_speed_attributes(
     usage: TokenUsage | None,
     estimated_output_tokens: int,
 ) -> None:
+    estimated_input_tokens = _read_prompt_token_count(state.prompt_token_count)
+    if estimated_input_tokens is not None:
+        attrs["gpu_proxy.llm.estimated_input_tokens"] = estimated_input_tokens
     if state.first_token_monotonic is None or state.dispatch_monotonic is None:
         return
     ttft_s = state.first_token_monotonic - state.dispatch_monotonic
@@ -149,7 +169,7 @@ def _add_speed_attributes(
     prefill_tokens = (
         usage.input_tokens
         if usage is not None and usage.input_tokens > 0
-        else state.request_toks
+        else estimated_input_tokens or 0
     )
     if prefill_tokens > 0 and ttft_s > 0.0:
         attrs["gpu_proxy.llm.prefill_tps"] = prefill_tokens / ttft_s
@@ -195,7 +215,6 @@ class _UpstreamSpanObserver(UpstreamDispatchObserver):
             "gpu_proxy.llm.upstream_role": upstream_role,
             "gpu_proxy.llm.attempt_index": self._attempt_context.attempt_index,
             "gpu_proxy.llm.is_stream": self._state.is_client_stream,
-            "gpu_proxy.llm.estimated_input_tokens": self._state.request_toks,
         }
         self._state.active_span = get_tracer(_TRACER_NAME).start_span(
             span_spec.span_name,
@@ -307,7 +326,7 @@ class OpenAITokenStats(PluginBase):
         self._gen_tps_current = 0
         self._gen_tps_chars = ""
         self._prefill_stats_last_min = deque()
-        self._prefill_stats_last_s: list[tuple[int, int]] = []
+        self._prefill_stats_last_s: list[tuple[Future[int], int]] = []
         self._prefill_tps_last_min = 0
         self._prefill_tps_peak = 0
         self._tps_task: asyncio.Task[None] | None = None
@@ -320,6 +339,33 @@ class OpenAITokenStats(PluginBase):
 
     def _count_tokens(self, text: str) -> int:
         return len(self._encoding.encode(text, allowed_special="all"))
+
+    def _count_prompt_tokens(
+        self, request_id: int, api_format: OpenAIAPIFormat, request_body: dict
+    ) -> int:
+        """Count the tokens in a request prompt."""
+        try:
+            return self._count_tokens(api_format.extract_prompt_text(request_body))
+        except Exception:
+            _logger.exception("Failed to count prompt tokens for request %d", request_id)
+            return 0
+
+    def _submit_prompt_token_count(
+        self, request_id: int, api_format: OpenAIAPIFormat, request_body: dict
+    ) -> Future[int] | None:
+        """Queue a prompt count if there is room."""
+        if not _PROMPT_TOKEN_SLOTS.acquire(blocking=False):
+            return None
+        try:
+            prompt_token_count = _PROMPT_TOKEN_WORKER.submit(
+                self._count_prompt_tokens, request_id, api_format, request_body
+            )
+        except RuntimeError:
+            _PROMPT_TOKEN_SLOTS.release()
+            _logger.exception("Failed to queue prompt token count for request %d", request_id)
+            return None
+        prompt_token_count.add_done_callback(_release_prompt_token_slot)
+        return prompt_token_count
 
     def __del__(self) -> None:
         try:
@@ -382,11 +428,6 @@ class OpenAITokenStats(PluginBase):
         )
         state.is_stream = is_body_stream
         state.state_change_timestamp = time.time()
-        try:
-            state.request_toks = self._count_tokens(api_format.extract_prompt_text(parsed))
-        except Exception as e:
-            _logger.error("Failed to count request tokens: %s", e)
-            state.request_toks = 0
         self._requests[request_id] = state
         attempt_context = get_attempt_trace_context()
         if attempt_context is not None:
@@ -400,6 +441,7 @@ class OpenAITokenStats(PluginBase):
         api_format.enable_streaming(parsed)
         new_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
         headers["Content-Length"] = str(len(new_body))
+        state.prompt_token_count = self._submit_prompt_token_count(request_id, api_format, parsed)
         return headers, new_body, path
 
     @override
@@ -445,7 +487,10 @@ class OpenAITokenStats(PluginBase):
         n = len(self._prefill_stats_last_min)
         deltas = [0] * n
         for i, stats in enumerate(reversed(self._prefill_stats_last_min)):
-            for request_toks, prefilling_s in stats:
+            for prompt_token_count, prefilling_s in stats:
+                request_toks = _read_prompt_token_count(prompt_token_count)
+                if request_toks is None:
+                    continue
                 prefill_tps = request_toks / prefilling_s
                 deltas[i] += prefill_tps
                 end = i + prefilling_s
@@ -577,7 +622,8 @@ class OpenAITokenStats(PluginBase):
         
         if state.state == _PREFILLING and has_delta:
             prefilling_s = max(1, int(math.ceil(time.time() - state.state_change_timestamp)))
-            self._prefill_stats_last_s.append((state.request_toks, prefilling_s))
+            if state.prompt_token_count is not None:
+                self._prefill_stats_last_s.append((state.prompt_token_count, prefilling_s))
             state.state = _GENERATING
             state.state_change_timestamp = time.time()
             self._publish_stats()

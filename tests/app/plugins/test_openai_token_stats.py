@@ -3,6 +3,9 @@
 import asyncio
 import json
 import re
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
+from typing import Callable
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -49,6 +52,7 @@ _REASONING_TOKENS = 7
 _PRE_DISPATCH_DELAY_S = 0.08
 _PRE_DISPATCH_MAX_TTFT_MS = 50.0
 _DECODE_DELAY_S = 0.015
+_PROMPT_COUNT_TIMEOUT_S = 5.0
 
 _PANEL_TITLE = "Token Usage"
 # A chat request body with nothing in it the plugin needs to count.
@@ -915,18 +919,47 @@ class TestApiParity:
         assert forwarded["stream"] is True
         assert ("stream_options" in forwarded) is has_stream_options
 
-    async def test_request_tokens_feed_the_prefill_rate(
+    async def test_prefill_rate_updates_after_background_prompt_count(
         self, wire: Wire, token_stats_plugin: tuple[OpenAITokenStats, PublishedPanels],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Prompt tokens count toward the prefill rate."""
+        """The response can finish before the prompt count is ready."""
         plugin, published = token_stats_plugin
-        await _start(plugin, wire.request(_HISTORY), wire.path)
-        attempt = wire.attempt()
-        await _chunk(plugin, attempt.start() + attempt.content(_BURST), wire.path)
+        allow_prompt_count = Event()
+        prompt_counts: list[Future[int]] = []
+        submit_work = ThreadPoolExecutor.submit
+
+        def submit_delayed_prompt_count[**Parameters](
+            executor: ThreadPoolExecutor, count_prompt: Callable[Parameters, int], /,
+            *args: Parameters.args, **kwargs: Parameters.kwargs,
+        ) -> Future[int]:
+            """Hold the count until the response finishes."""
+            def count_after_response() -> int:
+                """Count the prompt after the test releases the worker."""
+                assert allow_prompt_count.wait(_PROMPT_COUNT_TIMEOUT_S)
+                return count_prompt(*args, **kwargs)
+
+            prompt_count = submit_work(executor, count_after_response)
+            prompt_counts.append(prompt_count)
+            return prompt_count
+
+        monkeypatch.setattr(ThreadPoolExecutor, "submit", submit_delayed_prompt_count)
+        try:
+            await _start(plugin, wire.request(_HISTORY), wire.path)
+            attempt = wire.attempt()
+            await _chunk(plugin, attempt.start() + attempt.content(_BURST), wire.path)
+            plugin.update_tps_and_publish()
+            html = _last_panel(published)[1]
+            assert _prefill_rate(html) == 0
+            assert _stage_counts(html) == (0, 1)
+            await _chunk(plugin, b"", wire.path, is_final=True)
+        finally:
+            allow_prompt_count.set()
+
+        [prompt_count] = prompt_counts
+        await asyncio.wait_for(asyncio.wrap_future(prompt_count), _PROMPT_COUNT_TIMEOUT_S)
         plugin.update_tps_and_publish()
-        html = _last_panel(published)[1]
-        assert _prefill_rate(html) == _tokens("be brief\nwhat is the weather\nsunny\n")
-        assert _stage_counts(html) == (0, 1)
+        assert _prefill_rate(_last_panel(published)[1]) == _tokens("be brief\nwhat is the weather\nsunny\n")
 
     @pytest.mark.parametrize(
         "piece, generated",
