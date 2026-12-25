@@ -15,6 +15,7 @@ from app.plugins.openai_api_formats.base import (
     TokenUsage,
     build_tool_call_update,
     extract_reasoning_tokens,
+    extract_token_count,
 )
 from app.plugins.utils import SSEByteDecoder
 
@@ -1135,9 +1136,9 @@ class ResponsesAPIFormat(ConversationAPIFormat):
             return None
         reasoning_tokens = extract_reasoning_tokens(usage, "output_tokens_details")
         return TokenUsage(
-            usage.get("input_tokens", 0),
-            usage.get("output_tokens", 0),
-            usage.get("total_tokens", 0),
+            extract_token_count(usage, "input_tokens"),
+            extract_token_count(usage, "output_tokens"),
+            extract_token_count(usage, "total_tokens"),
             reasoning_tokens,
         )
 

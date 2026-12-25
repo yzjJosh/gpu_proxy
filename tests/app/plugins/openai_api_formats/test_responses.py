@@ -1458,6 +1458,13 @@ class TestExtractTokenUsage:
         }
         assert _RESPONSES_API_FORMAT.extract_token_usage(stream_event) == TokenUsage(3, 4, 0)
 
+    @pytest.mark.parametrize("invalid_count", [None, "5", True])
+    def test_reads_invalid_counts_as_zero(self, invalid_count: str | bool | None) -> None:
+        """Counts that are not whole numbers become zero."""
+        usage = {"input_tokens": invalid_count, "output_tokens": invalid_count, "total_tokens": invalid_count}
+        stream_event = {"type": "response.completed", "response": {"usage": usage}}
+        assert _RESPONSES_API_FORMAT.extract_token_usage(stream_event) == TokenUsage(0, 0, 0)
+
     @pytest.mark.parametrize(
         "stream_event",
         [

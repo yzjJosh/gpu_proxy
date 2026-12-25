@@ -29,6 +29,7 @@ from aiohttp import (
     web,
 )
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 
@@ -41,6 +42,7 @@ from app.plugins.openai_token_stats import OpenAITokenStats
 from app.proxy import GpuPriorityProxy
 from app.service_state import ServiceStateEnum
 from tests.app.conftest import (
+    CHAT_WIRE,
     BodyAppenderPlugin,
     CacheForwardPlugin,
     CancelTrackingPlugin,
@@ -58,6 +60,7 @@ from tests.app.conftest import (
     MutatorPlugin,
     PrepareTargetRecorder,
     UIPublisherPlugin,
+    Wire,
     collect_metric_points,
     extract_sse_field,
     find_spans_by_name,
@@ -65,6 +68,7 @@ from tests.app.conftest import (
     sse_delta_content,
     sse_done,
     sse_event,
+    sse_tool_call_null_fields,
     sse_usage,
 )
 
@@ -154,6 +158,15 @@ class RecordedRequest:
     body: bytes
 
 
+@dataclass
+class ScriptedReply:
+    """One streamed reply an upstream gives to a single request."""
+
+    body: bytes
+    status: int = HTTP_OK
+    delay: float = 0.0
+
+
 class UpstreamServer:
     """A real HTTP and WebSocket server standing in for a proxied upstream."""
 
@@ -166,6 +179,7 @@ class UpstreamServer:
         self.response_headers: dict[str, str] = {}
         self.chunks: list[bytes] = []
         self.chunk_gap: float = 0.0
+        self.scripted_replies: list[ScriptedReply] = []
         self.response_delay: float = 0.0
         self.reject_websocket: bool = False
         self.ws_greeting: Optional[str] = None
@@ -206,6 +220,9 @@ class UpstreamServer:
         )
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await self._handle_websocket(request)
+        if self.scripted_replies:
+            reply = self.scripted_replies.pop(0)
+            self.status, self.chunks, self.response_delay = reply.status, [reply.body], reply.delay
         if self.response_delay:
             await asyncio.sleep(self.response_delay)
         if self.chunks:
@@ -3739,14 +3756,14 @@ class TestProxyTelemetry:
         assert gen_spans[0].attributes["gpu_proxy.llm.upstream_role"] == "backup"
         assert gen_spans[0].attributes["gpu_proxy.llm.outcome"] == "succeeded"
 
-    async def test_target_to_backup_failover_sets_fallback_and_emits_two_gen_ai_spans(
+    async def test_target_to_backup_failover_sets_fallback_and_emits_one_gen_ai_span(
         self,
         start_with_plugins: StartWithPlugins,
         target: UpstreamServer,
         backup: UpstreamServer,
         telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
     ) -> None:
-        """Target 500 failover to backup sets fallback_triggered and emits target then backup spans."""
+        """Target 500 failover to backup sets fallback_triggered and emits only the backup span."""
         exporter, _ = telemetry_backends
         service = replace(
             make_service("ocr", target.url),
@@ -3777,13 +3794,10 @@ class TestProxyTelemetry:
         assert req_attrs["gpu_proxy.route_target"] == "backup"
 
         gen_spans = find_spans_by_name(exporter, "gen_ai.chat")
-        assert len(gen_spans) == 2
-        assert gen_spans[0].attributes["gpu_proxy.llm.upstream_role"] == "target"
-        assert gen_spans[0].attributes["gpu_proxy.llm.outcome"] == "upstream_error"
-        assert gen_spans[0].status.status_code == StatusCode.ERROR
-        assert gen_spans[1].attributes["gpu_proxy.llm.upstream_role"] == "backup"
-        assert gen_spans[1].attributes["gpu_proxy.llm.outcome"] == "succeeded"
-        assert gen_spans[1].status.status_code == StatusCode.UNSET
+        assert len(gen_spans) == 1
+        assert gen_spans[0].attributes["gpu_proxy.llm.upstream_role"] == "backup"
+        assert gen_spans[0].attributes["gpu_proxy.llm.outcome"] == "succeeded"
+        assert gen_spans[0].status.status_code == StatusCode.UNSET
 
     async def test_upstream_error_and_queue_timeout_and_client_disconnect_outcomes(
         self,
@@ -4026,3 +4040,357 @@ class TestProxyTelemetry:
         }
         assert container_values[(service.container, "llm")] == SMALL_LOAD_MIB
         assert container_values[("unmanaged-worker", "unmanaged")] == OTHER_LOAD_MIB
+
+
+_LLM_HISTORY = [{"role": "user", "content": "explain gravity"}]
+_LOOP_BLOCK = "repeat_block_" * 6
+_FIRST_USAGE = (30, 5, 35)
+_FINAL_USAGE = (40, 8, 48)
+_GUARD_AND_STATS = [
+    plugin_entry("guard", "OpenAIGuardRail", break_loops=True, force_final_output=True),
+    plugin_entry("inner-guard", "OpenAIGuardRail", break_loops=True, force_final_output=True),
+    plugin_entry("final-output-guard", "OpenAIGuardRail", break_loops=False, force_final_output=True),
+    plugin_entry("tokens", "OpenAITokenStats"),
+]
+_HELD_TOOL_CALL_GAP_S = 0.2
+_HELD_TOOL_CALL_GAP_MS = 200.0
+
+
+def _make_looping_reply(wire: Wire = CHAT_WIRE) -> ScriptedReply:
+    """An answer the guard rail rejects because it repeats itself."""
+    return ScriptedReply(wire.reply("1", ("content", _LOOP_BLOCK), ("content", _LOOP_BLOCK), finish=None))
+
+
+def _make_answer(
+    wire: Wire = CHAT_WIRE, text: str = "gravity pulls", usage: tuple[int, int, int] = _FINAL_USAGE
+) -> ScriptedReply:
+    """A good answer that reports its usage."""
+    attempt = wire.attempt("2")
+    return ScriptedReply(attempt.start() + attempt.content(text) + attempt.finish("stop", usage))
+
+
+def _make_reasoning_only_reply(wire: Wire = CHAT_WIRE) -> ScriptedReply:
+    """An answer the guard rail rejects at its end because it has no content."""
+    attempt = wire.attempt("1")
+    return ScriptedReply(attempt.start() + attempt.reasoning("hmm") + attempt.finish("stop", _FIRST_USAGE))
+
+
+async def _get_request_and_llm_spans(
+    exporter: InMemorySpanExporter, llm_span_name: str = "gen_ai.chat"
+) -> tuple[ReadableSpan, ReadableSpan]:
+    """Wait for the only request span and return it with the only LLM span."""
+    await wait_until(lambda: len(find_spans_by_name(exporter, "gpu_proxy.request")) == 1)
+    [request_span] = find_spans_by_name(exporter, "gpu_proxy.request")
+    [llm_span] = [span for span in exporter.get_finished_spans() if span.name.startswith("gen_ai.")]
+    assert llm_span.name == llm_span_name
+    return request_span, llm_span
+
+
+async def _start_guard_and_stats_proxy(
+    start_proxy: StartProxy, services: list[ServiceConfig], port: int, tmp_path: Path
+) -> ProxyHarness:
+    """Start a proxy whose services can use guard rail and token stats."""
+    config = make_config(services, port, plugins=_GUARD_AND_STATS)
+    manager = PluginManager(str(tmp_path), config, test_plugins=[OpenAIGuardRail, OpenAITokenStats])
+    harness = await start_proxy(config, manager)
+    await harness.wait_for_poll()
+    return harness
+
+
+@pytest.fixture(params=["guard-first", "stats-first", "loopback"])
+async def guarded_llm(
+    request: pytest.FixtureRequest, start_proxy: StartProxy, target: UpstreamServer, tmp_path: Path
+) -> ProxyHarness:
+    """A proxy whose llm service has a guard rail and token stats, in each supported layout."""
+    port = free_port()
+    llm = replace(make_service("llm", target.url), gpu_routes=["/v1"])
+    if request.param == "loopback":
+        services = [
+            replace(llm, target=f"http://raw.local:{port}", external=True, plugins=["guard"]),
+            replace(make_service("raw", target.url), gpu_routes=["/v1"], plugins=["tokens"]),
+        ]
+    else:
+        plugins = ["guard", "tokens"] if request.param == "guard-first" else ["tokens", "guard"]
+        services = [replace(llm, plugins=plugins)]
+    return await _start_guard_and_stats_proxy(start_proxy, services, port, tmp_path)
+
+
+class TestGuardedLLMTelemetry:
+    """Guard rail and token stats together send one LLM span per client request."""
+
+    @pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])
+    async def test_answer_is_recorded_once(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+        wire: Wire, stream: bool,
+    ) -> None:
+        """A good answer sends one span with usage, speed and model."""
+        target.scripted_replies = [_make_answer(wire)]
+        reply = await guarded_llm.send(wire.path, "llm.local", "POST", wire.request(_LLM_HISTORY, stream))
+        assert reply.status == HTTP_OK
+        answer = wire.content_of(reply.body) if stream else reply.text
+        assert "gravity pulls" in answer
+
+        span_name = "gen_ai.chat" if wire is CHAT_WIRE else "gen_ai.responses"
+        _, llm_span = await _get_request_and_llm_spans(span_exporter, span_name)
+        attrs = llm_span.attributes
+        assert attrs["gpu_proxy.llm.outcome"] == "succeeded"
+        assert attrs["gpu_proxy.llm.discarded_attempts"] == 0
+        assert attrs["gpu_proxy.llm.is_stream"] is stream
+        assert attrs["gen_ai.usage.input_tokens"] == _FINAL_USAGE[0]
+        assert attrs["gen_ai.usage.output_tokens"] == _FINAL_USAGE[1]
+        assert attrs["gpu_proxy.llm.ttft_ms"] > 0
+        assert attrs["gpu_proxy.llm.prefill_tps"] > 0
+
+    async def test_rejected_answer_is_counted_as_discarded(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter, wire: Wire,
+    ) -> None:
+        """An answer rejected midway adds estimated discarded tokens to the one span."""
+        target.scripted_replies = [_make_looping_reply(wire), _make_answer(wire)]
+        reply = await guarded_llm.send(wire.path, "llm.local", "POST", wire.request(_LLM_HISTORY))
+        assert "gravity pulls" in wire.content_of(reply.body)
+
+        span_name = "gen_ai.chat" if wire is CHAT_WIRE else "gen_ai.responses"
+        request_span, llm_span = await _get_request_and_llm_spans(span_exporter, span_name)
+        attrs = llm_span.attributes
+        assert attrs["gpu_proxy.llm.outcome"] == "succeeded"
+        assert attrs["gpu_proxy.llm.discarded_attempts"] == 1
+        assert attrs["gpu_proxy.llm.is_discarded_usage_estimated"] is True
+        assert attrs["gpu_proxy.llm.discarded_output_tokens"] > 0
+        assert attrs["gen_ai.usage.output_tokens"] == _FINAL_USAGE[1]
+        assert attrs["gen_ai.operation.name"] in span_name
+        assert request_span.attributes["gpu_proxy.guard_rail.retries"] == 1
+
+    async def test_reported_usage_of_rejected_answer_is_kept(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter, wire: Wire,
+    ) -> None:
+        """An answer rejected at its end adds its reported tokens, not estimates."""
+        target.scripted_replies = [_make_reasoning_only_reply(wire), _make_answer(wire)]
+        await guarded_llm.send(wire.path, "llm.local", "POST", wire.request(_LLM_HISTORY))
+        span_name = "gen_ai.chat" if wire is CHAT_WIRE else "gen_ai.responses"
+        _, llm_span = await _get_request_and_llm_spans(span_exporter, span_name)
+        attrs = llm_span.attributes
+        assert attrs["gpu_proxy.llm.discarded_input_tokens"] == _FIRST_USAGE[0]
+        assert attrs["gpu_proxy.llm.discarded_output_tokens"] == _FIRST_USAGE[1]
+        assert attrs["gpu_proxy.llm.is_discarded_usage_estimated"] is False
+
+    @pytest.mark.parametrize("invalid_count", [None, "5"], ids=["null", "text"])
+    async def test_rejected_answer_with_invalid_token_counts_is_retried(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+        invalid_count: str | None,
+    ) -> None:
+        """Invalid token counts count as zero, and the client gets the second answer."""
+        attempt = CHAT_WIRE.attempt("1")
+        invalid_usage = {
+            "prompt_tokens": _FIRST_USAGE[0], "completion_tokens": invalid_count, "total_tokens": invalid_count,
+        }
+        target.scripted_replies = [
+            ScriptedReply(attempt.reasoning("hmm") + sse_event({"usage": invalid_usage}) + attempt.finish("stop")),
+            _make_answer(),
+        ]
+        reply = await guarded_llm.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        assert reply.status == HTTP_OK
+        assert "gravity pulls" in CHAT_WIRE.content_of(reply.body)
+        _, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "succeeded"
+        assert llm_span.attributes["gpu_proxy.llm.discarded_input_tokens"] == _FIRST_USAGE[0]
+        assert llm_span.attributes["gpu_proxy.llm.discarded_output_tokens"] == 0
+
+    async def test_retry_that_gets_bad_request_is_an_upstream_error(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """A 400 to a retry is a failure, and adds no discarded tokens of its own."""
+        target.scripted_replies = [
+            _make_reasoning_only_reply(), ScriptedReply(b'{"error": "bad"}', HTTP_BAD_REQUEST),
+        ]
+        reply = await guarded_llm.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        assert reply.status == HTTP_OK
+        _, llm_span = await _get_request_and_llm_spans(span_exporter)
+        attrs = llm_span.attributes
+        assert attrs["gpu_proxy.llm.outcome"] == "upstream_error"
+        assert attrs["http.response.status_code"] == HTTP_BAD_REQUEST
+        assert attrs["gpu_proxy.llm.discarded_input_tokens"] == _FIRST_USAGE[0]
+        assert "gpu_proxy.llm.ttft_ms" not in attrs
+        assert llm_span.status.status_code == StatusCode.ERROR
+
+    async def test_first_bad_request_is_a_client_error(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """A 400 with no retry before it is the client's error."""
+        target.scripted_replies = [ScriptedReply(b'{"error": "bad"}', HTTP_BAD_REQUEST)]
+        reply = await guarded_llm.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        assert reply.status == HTTP_BAD_REQUEST
+        _, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "client_error"
+        assert llm_span.status.status_code == StatusCode.UNSET
+
+    async def test_client_that_leaves_during_a_retry(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """The rejected answer stays counted when the client leaves before the next one."""
+        slow_answer = replace(_make_answer(), delay=STALLED_RESPONSE)
+        target.scripted_replies = [_make_looping_reply(), slow_answer]
+        request_task = asyncio.create_task(
+            guarded_llm.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        )
+        await wait_until(lambda: len(target.requests) == 2)
+        request_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request_task
+        request_span, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "cancelled_client"
+        assert llm_span.attributes["gpu_proxy.llm.discarded_attempts"] == 1
+        assert request_span.attributes["gpu_proxy.guard_rail.retries"] == 1
+
+    @pytest.mark.parametrize("retries", [0, 1], ids=["first-answer", "second-answer"])
+    async def test_guard_rail_failure_is_an_upstream_error(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter, retries: int,
+    ) -> None:
+        """An event the guard rail cannot read fails the LLM span and keeps discarded tokens."""
+        target.scripted_replies = [_make_reasoning_only_reply()] * retries + [
+            ScriptedReply(sse_delta_content("1", "hi") + sse_event({"choices": [{"delta": "text"}]}))
+        ]
+        await guarded_llm.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        _, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "upstream_error"
+        assert llm_span.attributes["gpu_proxy.llm.discarded_attempts"] == retries
+        assert llm_span.attributes.get("gpu_proxy.llm.discarded_output_tokens", 0) == retries * _FIRST_USAGE[1]
+        assert llm_span.status.status_code == StatusCode.ERROR
+
+    async def test_held_tool_call_counts_from_its_first_piece(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """First token time is when the backend sends output, not when it is approved."""
+        target.chunk_gap = _HELD_TOOL_CALL_GAP_S
+        tool_call = sse_tool_call_null_fields("c1", "search", '{"q": "gpu"}', "1")
+        first_event, rest = tool_call.split(b"\n\n", 1)
+        target.chunks = [first_event + b"\n\n", rest + CHAT_WIRE.attempt("1").finish("tool_calls", _FINAL_USAGE)]
+        await guarded_llm.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        _, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.ttft_ms"] < _HELD_TOOL_CALL_GAP_MS
+
+    async def test_legacy_completions_are_recorded(
+        self, guarded_llm: ProxyHarness, target: UpstreamServer, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """Legacy completions skip the guard rail and are still recorded once."""
+        target.scripted_replies = [
+            ScriptedReply(sse_event({"choices": [{"text": "return a"}]}) + sse_usage(*_FINAL_USAGE) + sse_done())
+        ]
+        await guarded_llm.send(
+            "/v1/completions", "llm.local", "POST", b'{"model": "fim", "prompt": "def f", "stream": true}'
+        )
+        _, llm_span = await _get_request_and_llm_spans(span_exporter, "gen_ai.completions")
+        assert llm_span.attributes["gen_ai.usage.output_tokens"] == _FINAL_USAGE[1]
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "succeeded"
+
+
+class TestLLMTelemetryRouting:
+    """The one LLM span names the service and backend that gave the final answer."""
+
+    async def test_guard_rails_on_both_services_share_one_count(
+        self, start_proxy: StartProxy, target: UpstreamServer, tmp_path: Path, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """Retries made by either guard rail are counted on one span."""
+        port = free_port()
+        outer = replace(
+            make_service("llm", f"http://raw.local:{port}"), external=True, plugins=["guard", "tokens"]
+        )
+        inner = replace(
+            make_service("raw", target.url), gpu_routes=["/v1"], plugins=["inner-guard", "tokens"]
+        )
+        harness = await _start_guard_and_stats_proxy(start_proxy, [outer, inner], port, tmp_path)
+        target.scripted_replies = [_make_looping_reply(), _make_reasoning_only_reply(), _make_answer()]
+        await harness.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        request_span, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.discarded_attempts"] == 2
+        assert llm_span.attributes["gpu_proxy.leaf_service"] == "raw"
+        assert llm_span.attributes["gpu_proxy.service"] == "llm"
+        assert request_span.attributes["gpu_proxy.guard_rail.retries"] == 2
+        assert request_span.attributes["gpu_proxy.guard_rail.trigger_reasons"] == "loop_detection,no_final_output"
+
+    async def test_entry_guard_rail_rejects_while_inner_one_is_retrying(
+        self, start_proxy: StartProxy, target: UpstreamServer, tmp_path: Path, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """The inner guard rail stops once the entry one rejects its retry."""
+        port = free_port()
+        outer = replace(make_service("llm", f"http://raw.local:{port}"), external=True, plugins=["guard"])
+        inner = replace(
+            make_service("raw", target.url), gpu_routes=["/v1"], plugins=["final-output-guard", "tokens"]
+        )
+        harness = await _start_guard_and_stats_proxy(start_proxy, [outer, inner], port, tmp_path)
+        target.scripted_replies = [_make_reasoning_only_reply(), _make_looping_reply(), _make_answer()]
+        reply = await harness.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        assert "gravity pulls" in CHAT_WIRE.content_of(reply.body)
+        assert len(target.requests) == 3
+        request_span, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert request_span.attributes["gpu_proxy.guard_rail.trigger_reasons"] == "no_final_output,loop_detection"
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "succeeded"
+        assert llm_span.attributes["gpu_proxy.llm.discarded_attempts"] == 2
+        assert llm_span.attributes["gen_ai.usage.output_tokens"] == _FINAL_USAGE[1]
+
+    @pytest.mark.parametrize(
+        "backup_status, outcome",
+        [(HTTP_OK, "succeeded"), (HTTP_INTERNAL_SERVER_ERROR, "upstream_error")],
+        ids=["backup-works", "backup-fails"],
+    )
+    async def test_direct_backup_after_loopback_failure(
+        self, start_proxy: StartProxy, target: UpstreamServer, backup: UpstreamServer, tmp_path: Path,
+        span_exporter: InMemorySpanExporter, backup_status: int, outcome: str,
+    ) -> None:
+        """A failed loopback service leaves no trace on the span of the entry's backup."""
+        port = free_port()
+        entry = replace(
+            make_service("llm", f"http://raw.local:{port}"), external=True, backup=backup.url, plugins=["tokens"]
+        )
+        inner = replace(make_service("raw", target.url), gpu_routes=["/v1"], plugins=["tokens"])
+        harness = await _start_guard_and_stats_proxy(start_proxy, [entry, inner], port, tmp_path)
+        target.status = HTTP_INTERNAL_SERVER_ERROR
+        backup.scripted_replies = [replace(_make_answer(), status=backup_status)]
+        await harness.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        request_span, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == outcome
+        assert llm_span.attributes["gpu_proxy.llm.upstream_role"] == "backup"
+        assert llm_span.attributes["gpu_proxy.leaf_service"] == "llm"
+        assert request_span.attributes["gpu_proxy.fallback_triggered"] is True
+        assert request_span.attributes["gpu_proxy.llm.model"] == "test"
+
+    async def test_unhealthy_service_without_backup(
+        self, start_proxy: StartProxy, target: UpstreamServer, tmp_path: Path, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """A request that reaches no backend sends a zero length failed span."""
+        service = replace(
+            make_service("llm", target.url), gpu_routes=["/v1"], plugins=["tokens"],
+            health_check_command="/bin/false", health_check_interval=1,
+        )
+        harness = await _start_guard_and_stats_proxy(start_proxy, [service], free_port(), tmp_path)
+        await harness.wait_for_health("llm", False)
+        reply = await harness.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        assert reply.status == HTTP_SERVICE_UNAVAILABLE
+        request_span, llm_span = await _get_request_and_llm_spans(span_exporter)
+        assert request_span.attributes["http.response.status_code"] == HTTP_SERVICE_UNAVAILABLE
+        assert llm_span.attributes["gpu_proxy.llm.outcome"] == "upstream_error"
+        assert llm_span.start_time == llm_span.end_time
+        assert "gen_ai.operation.name" not in llm_span.attributes
+
+    async def test_guard_rail_alone_sends_no_llm_span(
+        self, start_proxy: StartProxy, target: UpstreamServer, tmp_path: Path, span_exporter: InMemorySpanExporter,
+    ) -> None:
+        """Without token stats only the request span is sent."""
+        service = replace(make_service("llm", target.url), gpu_routes=["/v1"], plugins=["guard"])
+        harness = await _start_guard_and_stats_proxy(start_proxy, [service], free_port(), tmp_path)
+        target.scripted_replies = [_make_looping_reply(), _make_answer()]
+        await harness.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        await wait_until(lambda: len(span_exporter.get_finished_spans()) == 1)
+        [request_span] = span_exporter.get_finished_spans()
+        assert request_span.name == "gpu_proxy.request"
+        assert request_span.attributes["gpu_proxy.guard_rail.retries"] == 1
+
+    async def test_retry_works_with_telemetry_off(
+        self, start_proxy: StartProxy, target: UpstreamServer, tmp_path: Path,
+    ) -> None:
+        """A rejected answer is retried the same way when telemetry is off."""
+        service = replace(make_service("llm", target.url), gpu_routes=["/v1"], plugins=["guard", "tokens"])
+        harness = await _start_guard_and_stats_proxy(start_proxy, [service], free_port(), tmp_path)
+        target.scripted_replies = [_make_looping_reply(), _make_answer()]
+        reply = await harness.send(CHAT_WIRE.path, "llm.local", "POST", CHAT_WIRE.request(_LLM_HISTORY))
+        assert "gravity pulls" in CHAT_WIRE.content_of(reply.body)
+        assert len(target.requests) == 2

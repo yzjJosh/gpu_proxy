@@ -41,8 +41,8 @@ from app.plugins.openai_guard_rail import OpenAIGuardRail
 from app.plugins.openai_token_stats import OpenAITokenStats
 from app.responses import AbstractMutatingResponse
 from app.telemetry.tracing import (
-    AttemptTraceContext,
-    get_attempt_trace_context,
+    LLMRequest,
+    get_request_trace_context,
     start_span,
     use_request_trace_context,
 )
@@ -4174,10 +4174,11 @@ class TestLoopDetectorBoundaryBehavior:
 
 
 _TELEMETRY_LOOP_BLOCK = "repeat_block_" * 6
+_LATE_USAGE = (70, 80, 150)
 
 
 class TestGuardRailTelemetry:
-    """OpenAIGuardRail records attempt contexts and guard-rail attributes on the entry span."""
+    """OpenAIGuardRail records retries and guard-rail attributes on the entry span."""
 
     async def test_clean_intercepted_request_emits_zero_retries_and_client_stream_flag(
         self, span_exporter: InMemorySpanExporter
@@ -4209,57 +4210,72 @@ class TestGuardRailTelemetry:
         assert attrs["gpu_proxy.guard_rail.exhausted"] is False
         assert "gpu_proxy.guard_rail.trigger_reasons" not in attrs
 
-    async def test_retry_creates_isolated_attempt_contexts_and_records_abort_reason(
-        self, span_exporter: InMemorySpanExporter
-    ) -> None:
-        """Each retry runs in its own AttemptTraceContext and records abort_reason on cancel."""
+    async def test_retry_reason_is_recorded(self, span_exporter: InMemorySpanExporter) -> None:
+        """A rejected answer adds its reason to the request."""
         plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 2})
-        seen_contexts: list[AttemptTraceContext] = []
-        replies = [
-            sse_content("1", _TELEMETRY_LOOP_BLOCK)
-            + sse_content("1", _TELEMETRY_LOOP_BLOCK)
-            + sse_done(),
+        upstream = _Upstream(
+            sse_content("1", _TELEMETRY_LOOP_BLOCK) + sse_content("1", _TELEMETRY_LOOP_BLOCK) + sse_done(),
             CHAT_WIRE.reply("2", ("content", "recovered")),
-        ]
-
-        async def observing_forward(
-            _headers: dict[str, str],
-            _body: bytes,
-            _path: str,
-            web_request: web.Request,
-            response: AbstractMutatingResponse,
-        ) -> bool:
-            attempt_context = get_attempt_trace_context()
-            if attempt_context is None:
-                raise AssertionError("attempt context missing inside forward")
-            seen_contexts.append(attempt_context)
-            payload = replies[len(seen_contexts) - 1]
-            response.set_status(200, "OK")
-            await response.prepare(web_request)
-            await response.write(payload)
-            if len(seen_contexts) == 1:
-                await asyncio.sleep(1.0)
-            await response.write_eof()
-            return True
-
+        )
         with (
             start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
-            use_request_trace_context("llm", req_span),
+            use_request_trace_context("llm", req_span) as request_context,
         ):
-            await _drive_result(plugin, observing_forward, _make_client_response())
-
-        assert len(seen_contexts) == 2
-        assert seen_contexts[0] is not seen_contexts[1]
-        assert seen_contexts[0].attempt_index == 0
-        assert seen_contexts[0].abort_reason == "loop_detection"
-        assert seen_contexts[1].attempt_index == 1
-        assert seen_contexts[1].abort_reason is None
+            await _drive_result(plugin, upstream.forward, _make_client_response())
+            assert request_context.retry_reasons == ["loop_detection"]
 
         attrs = span_exporter.get_finished_spans()[0].attributes
         assert attrs["gpu_proxy.guard_rail.retries"] == 1
         assert attrs["gpu_proxy.guard_rail.loop_retries"] == 1
         assert attrs["gpu_proxy.guard_rail.trigger_reasons"] == "loop_detection"
         assert attrs["gpu_proxy.guard_rail.exhausted"] is False
+
+    async def test_late_output_of_a_rejected_answer_is_ignored(
+        self, span_exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A forward that outlives its cancellation cannot change the final answer."""
+        _cap_asyncio_wait_timeout(monkeypatch, _CANCEL_DRAIN_SHORT_TIMEOUT_S)
+        plugin = OpenAIGuardRail({"break_loops": True, "max_retry_attempt": 2})
+        second_answer_started = asyncio.Event()
+        late_output_written = asyncio.Event()
+
+        async def forward(
+            _headers: dict[str, str], _body: bytes, _path: str,
+            web_request: web.Request, response: AbstractMutatingResponse,
+        ) -> bool:
+            request_context = get_request_trace_context()
+            retry_count = request_context.retry_count
+            request_context.record_call_start("llm", "target")
+            request_context.record_call_status(retry_count, 200)
+            await response.prepare(web_request)
+            if retry_count == 0:
+                await response.write(sse_content("1", _TELEMETRY_LOOP_BLOCK) + sse_content("1", _TELEMETRY_LOOP_BLOCK))
+                try:
+                    await second_answer_started.wait()
+                except asyncio.CancelledError:
+                    await second_answer_started.wait()
+                await response.write(sse_event({"model": "stale", "choices": []}) + sse_usage(*_LATE_USAGE))
+                request_context.record_call_end(retry_count, "stale error")
+                late_output_written.set()
+                return False
+            second_answer_started.set()
+            await late_output_written.wait()
+            await response.write(CHAT_WIRE.reply("2", ("content", "recovered")))
+            await response.write_eof()
+            return True
+
+        with (
+            start_span("gpu_proxy.request", kind=SpanKind.SERVER) as req_span,
+            use_request_trace_context("llm", req_span) as request_context,
+        ):
+            request_context.begin_llm_request(LLMRequest("gen_ai.chat", "chat", "requested", None))
+            await _drive_result(plugin, forward, _make_client_response())
+
+        attrs = span_exporter.get_finished_spans()[0].attributes
+        assert attrs["gpu_proxy.llm.outcome"] == "succeeded"
+        assert attrs["gen_ai.usage.is_reported"] is False
+        assert attrs["gpu_proxy.llm.is_discarded_usage_estimated"] is True
+        assert "gen_ai.response.model" not in attrs
 
     async def test_exhausted_retry_and_zero_max_retry_semantics(
         self, span_exporter: InMemorySpanExporter
@@ -4458,13 +4474,11 @@ def _make_traced_streaming_forward(
         web_request: web.Request,
         response: AbstractMutatingResponse,
     ) -> bool:
-        attempt_context = get_attempt_trace_context()
-        if attempt_context is None:
-            raise AssertionError("attempt context missing inside forward")
+        request_context = get_request_trace_context()
         await token_stats.on_request(1, dict(headers), body, path)
-        attempt_context.notify_upstream_start("target")
-        is_cancelled = False
+        request_context.record_call_start("llm", "target")
         try:
+            request_context.record_call_status(0, _CANCEL_DRAIN_HTTP_OK)
             response.set_status(_CANCEL_DRAIN_HTTP_OK, "OK")
             await response.prepare(web_request)
             chunk = sse_event(
@@ -4480,14 +4494,9 @@ def _make_traced_streaming_forward(
             await response.write(mutated)
             await hold_stream.wait()
             return True
-        except asyncio.CancelledError:
-            is_cancelled = True
-            raise
         finally:
             await asyncio.sleep(_CANCEL_DRAIN_UNWIND_DELAY_S)
-            attempt_context.notify_upstream_end(
-                _CANCEL_DRAIN_HTTP_OK, None, is_cancelled
-            )
+            request_context.record_call_end(0, None)
             forward_unwound.set()
 
     return streaming_forward
@@ -4522,7 +4531,7 @@ class TestGuardRailCancellationDrain:
                     )
                 finally:
                     assert forward_unwound.is_set()
-                    assert req_context.resolved_model == _CANCEL_DRAIN_SERVED_MODEL
+                    assert req_context.response_model == _CANCEL_DRAIN_SERVED_MODEL
 
         request_task = asyncio.create_task(run_request())
         await asyncio.wait_for(

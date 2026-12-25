@@ -18,6 +18,7 @@ __all__ = [
     "extract_chat_delta_reasoning",
     "extract_chat_tool_call_fields",
     "extract_reasoning_tokens",
+    "extract_token_count",
     "find_api_format_by_exact_path",
     "find_api_format_by_path_prefix",
     "find_matching_path_prefix",
@@ -300,6 +301,22 @@ def extract_chat_tool_call_fields(tool_call: dict) -> tuple[str, str]:
     return function.get("name") or "", function.get("arguments") or ""
 
 
+def extract_token_count(usage: dict, count_key: str) -> int:
+    """Return one token count, or 0 when it is missing or not a whole number.
+
+    Args:
+        usage: Token usage mapping from an OpenAI response event.
+        count_key: Name of the count to read.
+
+    Returns:
+        The token count.
+    """
+    token_count = usage.get(count_key)
+    if isinstance(token_count, int) and not isinstance(token_count, bool):
+        return token_count
+    return 0
+
+
 def extract_reasoning_tokens(usage: dict, details_key: str) -> int | None:
     """Return reported reasoning tokens from a usage details block, or None.
 
@@ -356,9 +373,9 @@ class ChoicesBasedAPIFormat(OpenAIAPIFormat):
             return None
         reasoning_tokens = extract_reasoning_tokens(usage, "completion_tokens_details")
         return TokenUsage(
-            usage.get("prompt_tokens", 0),
-            usage.get("completion_tokens", 0),
-            usage.get("total_tokens", 0),
+            extract_token_count(usage, "prompt_tokens"),
+            extract_token_count(usage, "completion_tokens"),
+            extract_token_count(usage, "total_tokens"),
             reasoning_tokens,
         )
 

@@ -437,6 +437,14 @@ class TestChatCompletionsFormatOperations:
             _PROMPT_TOKENS, _COMPLETION_TOKENS, _TOTAL_TOKENS
         )
 
+    @pytest.mark.parametrize("invalid_count", [None, "5", True])
+    def test_extract_token_usage_reads_invalid_counts_as_zero(
+        self, invalid_count: str | bool | None
+    ) -> None:
+        """Counts that are not whole numbers become zero."""
+        usage = {"prompt_tokens": invalid_count, "completion_tokens": invalid_count, "total_tokens": invalid_count}
+        assert _CHAT_API_FORMAT.extract_token_usage({"usage": usage}) == TokenUsage(0, 0, 0)
+
     def test_extract_token_usage_reads_reasoning_tokens(self) -> None:
         """Nested completion_tokens_details.reasoning_tokens populates TokenUsage.reasoning_tokens."""
         stream_event = {

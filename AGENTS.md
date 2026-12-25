@@ -28,10 +28,13 @@ Bundled plugins:
 - `OpenAIGuardRail` — intercepts `/v1/chat/completions` and `/v1/responses`, forces streaming, detects repetition loops / duplicate + invalid tool calls / missing final output, and retries the model
 - `OpenAITokenStats` — real-time token counts and tokens-per-second (prefill + generate) telemetry
 
+**Request telemetry** (`app/telemetry/tracing.py`): one `RequestTraceContext` holds the state of a client request, including guard rail retries. Plugins and the proxy only update it. The proxy sends the request span and at most one LLM span when the request ends.
+
 The four OpenAI plugins read and write the wire format through per-API format adapters in `app/plugins/openai_api_formats/`, so chat completions, legacy completions, and the Responses API share the same logic:
 - `openai_api_formats/base.py` — `OpenAIAPIFormat`, `ConversationAPIFormat`, `ChoicesBasedAPIFormat`, shared data types, and path lookup helpers
 - `openai_api_formats/chat_completions.py` — `ChatCompletionsAPIFormat`
 - `openai_api_formats/legacy_completions.py` — `LegacyCompletionsAPIFormat`
+- `openai_api_formats/output_reporter.py` — `OutputReporter` and token counting: reports the text, usage and model of an answer to the request trace context
 - `openai_api_formats/responses.py` — `ResponsesAPIFormat`: Responses message history editing, stream event parsing, multi-attempt retry stream combining, and non-streaming response assembly
 
 **Configuration:** `config.yaml` at the repo root (template: `config.example.yaml`). Each service declares a `priority`, `vram_budget`, `hostname` (the demux key), `target` URL, optional `backup` URL, `gpu_routes`, and optional `health_check_command` / `is_persistent`. `total_vram_budget` and `listen_port` are set at the top level.

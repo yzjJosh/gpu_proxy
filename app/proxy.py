@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import time
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, NamedTuple, Optional, TYPE_CHECKING
@@ -45,12 +44,10 @@ from app.telemetry.metrics import (
 from app.telemetry.setup import is_enabled as is_telemetry_enabled
 from app.telemetry.tracing import (
     RequestTraceContext,
-    get_attempt_trace_context,
     get_request_trace_context,
     record_exception,
     set_current_span_attributes,
     start_span,
-    use_attempt_trace_context,
     use_extracted_trace_context,
     use_request_trace_context,
 )
@@ -100,65 +97,10 @@ class _EvictionCommandResult(NamedTuple):
     outcome: str
 
 
-def _get_current_attempt_index() -> int:
-    attempt_context = get_attempt_trace_context()
-    return attempt_context.attempt_index if attempt_context is not None else 0
-
-
 def _record_request_error_route() -> None:
     request_context = get_request_trace_context()
     if request_context is not None:
-        request_context.record_routing(_get_current_attempt_index(), route_target="error")
-
-
-def _finalize_request_span(
-    span: Span,
-    request_context: RequestTraceContext,
-    service_name: str,
-    response: AbstractMutatingResponse,
-    is_cancelled: bool,
-    unhandled_error: BaseException | None,
-) -> None:
-    status_code = (
-        response.status if response.prepared else request_context.explicit_status_code
-    )
-    attrs: dict[str, str | int | float] = {
-        "gpu_proxy.is_cancelled": is_cancelled,
-        "gpu_proxy.leaf_service": request_context.leaf_service or service_name,
-        "gpu_proxy.fallback_triggered": request_context.has_fallback_triggered,
-    }
-    if status_code is not None:
-        attrs["http.response.status_code"] = status_code
-    if request_context.route_target is not None:
-        attrs["gpu_proxy.route_target"] = request_context.route_target
-    if request_context.gate_decision is not None:
-        attrs["gpu_proxy.gate_decision"] = request_context.gate_decision
-    if request_context.gate_reason is not None:
-        attrs["gpu_proxy.gate_reason"] = request_context.gate_reason
-    if request_context.queue_wait_ms is not None:
-        attrs["gpu_proxy.queue_wait_ms"] = request_context.queue_wait_ms
-    if request_context.service_state_at_entry is not None:
-        attrs["gpu_proxy.service_state_at_entry"] = (
-            request_context.service_state_at_entry
-        )
-    if request_context.effective_remaining_vram_mib is not None:
-        attrs["gpu_proxy.effective_remaining_vram_mib"] = (
-            request_context.effective_remaining_vram_mib
-        )
-    if request_context.resolved_model is not None:
-        attrs["gpu_proxy.llm.model"] = request_context.resolved_model
-    if span.is_recording():
-        for key, value in attrs.items():
-            span.set_attribute(key, value)
-        is_server_error = (
-            status_code is not None and status_code >= _HTTP_INTERNAL_SERVER_ERROR
-        )
-        if (
-            unhandled_error is None
-            and not is_cancelled
-            and (is_server_error or request_context.route_target == "error")
-        ):
-            span.set_status(Status(StatusCode.ERROR))
+        request_context.record_routing(route_target="error")
 
 
 # Hop-by-hop headers not forwarded on responses
@@ -600,24 +542,18 @@ class GpuPriorityProxy:
                 commit_on_error=commit_on_error,
             )
 
-        attempt_scope = (
-            use_attempt_trace_context(attempt_index=0)
-            if get_attempt_trace_context() is None
-            else nullcontext()
+        return await self._dispatch_service_request(
+            service=service,
+            host=host,
+            path=path,
+            method=method,
+            web_request=web_request,
+            response=response,
+            headers=headers,
+            body=body,
+            recursion_depth=recursion_depth,
+            commit_on_error=commit_on_error,
         )
-        with attempt_scope:
-            return await self._dispatch_service_request(
-                service=service,
-                host=host,
-                path=path,
-                method=method,
-                web_request=web_request,
-                response=response,
-                headers=headers,
-                body=body,
-                recursion_depth=recursion_depth,
-                commit_on_error=commit_on_error,
-            )
 
     def _build_entry_span_attributes(
         self,
@@ -651,10 +587,7 @@ class GpuPriorityProxy:
             start_span("gpu_proxy.request", attributes=initial_attrs, kind=SpanKind.SERVER)
             as request_span,
             use_request_trace_context(service.name, request_span) as request_context,
-            use_attempt_trace_context(attempt_index=0),
         ):
-            is_cancelled = False
-            unhandled_error: BaseException | None = None
             try:
                 return await self._dispatch_service_request(
                     service=service,
@@ -668,21 +601,9 @@ class GpuPriorityProxy:
                     recursion_depth=0,
                     commit_on_error=commit_on_error,
                 )
-            except asyncio.CancelledError:
-                is_cancelled = True
-                raise
-            except Exception as exc:
-                unhandled_error = exc
-                raise
             finally:
-                _finalize_request_span(
-                    request_span,
-                    request_context,
-                    service.name,
-                    response,
-                    is_cancelled,
-                    unhandled_error,
-                )
+                if response.prepared:
+                    request_context.http_status_code = response.status
 
     async def _dispatch_service_request(
         self,
@@ -942,13 +863,11 @@ class GpuPriorityProxy:
         is_ws = self.is_websocket_upgrade(headers)
         is_gpu = _is_gpu_route(service, path) and not service.external
         request_context = get_request_trace_context()
-        attempt_index = _get_current_attempt_index()
 
         if state and state.state == ServiceStateEnum.unhealthy:
             if request_context is not None:
                 self._record_service_admission(request_context, service, state)
                 request_context.record_routing(
-                    attempt_index,
                     gate_decision="backup",
                     gate_reason="unhealthy_service",
                 )
@@ -996,7 +915,6 @@ class GpuPriorityProxy:
                 if not service.external:
                     self._record_service_admission(request_context, service, state)
                     request_context.record_routing(
-                        attempt_index,
                         gate_decision="bypass",
                         gate_reason="non_gpu_route",
                     )
@@ -1007,7 +925,6 @@ class GpuPriorityProxy:
                     if redirect_host is None and not is_self_loop:
                         request_context.record_admission(service.name)
                         request_context.record_routing(
-                            attempt_index,
                             gate_decision="bypass",
                             gate_reason="external_passthrough",
                         )
@@ -1065,7 +982,6 @@ class GpuPriorityProxy:
     ) -> bool:
         state = self.service_states[service.name]
         request_context = get_request_trace_context()
-        attempt_index = _get_current_attempt_index()
         if request_context is not None:
             self._record_service_admission(request_context, service, state)
 
@@ -1095,7 +1011,6 @@ class GpuPriorityProxy:
                     (time.monotonic() - queue_start) * _MILLIS_PER_SECOND
                 )
                 request_context.record_routing(
-                    attempt_index,
                     gate_decision="cancelled",
                     gate_reason="cancelled_in_queue",
                 )
@@ -1107,7 +1022,6 @@ class GpuPriorityProxy:
                 (time.monotonic() - queue_start) * _MILLIS_PER_SECOND
             )
             request_context.record_routing(
-                attempt_index,
                 gate_decision=decision,
                 gate_reason=reason,
             )
@@ -1254,7 +1168,7 @@ class GpuPriorityProxy:
             return  # already prepared, no-op
         request_context = get_request_trace_context()
         if request_context is not None:
-            request_context.explicit_status_code = status
+            request_context.http_status_code = status
         response.set_status(status, reason=reason)
         try:
             await response.prepare(web_request)
@@ -1301,16 +1215,14 @@ class GpuPriorityProxy:
 
         actual_body = body if body else None
         session = self._get_session(service_name)
-        attempt_context = get_attempt_trace_context()
         request_context = get_request_trace_context()
-        attempt_index = attempt_context.attempt_index if attempt_context is not None else 0
-        if attempt_context is not None:
-            attempt_context.notify_upstream_start(upstream_role)
+        retry_count = 0
+        if request_context is not None:
+            retry_count = request_context.retry_count
+            request_context.record_call_start(service_name, upstream_role)
 
         is_client_prepared = False
-        upstream_status: int | None = None
         upstream_error: str | None = None
-        is_cancelled = False
         try:
             async with session.request(
                 method,
@@ -1318,7 +1230,8 @@ class GpuPriorityProxy:
                 headers=headers,
                 data=actual_body,
             ) as resp:
-                upstream_status = resp.status
+                if request_context is not None:
+                    request_context.record_call_status(retry_count, resp.status)
                 response.set_status(resp.status, resp.reason)
                 # Copy response headers
                 for key, val in resp.headers.items():
@@ -1338,7 +1251,9 @@ class GpuPriorityProxy:
                         await response.write_eof()
                     _logger.error(f"Error: upstream server {url} responded status code {resp.status} and reason \"{resp.reason}\". Response body: {payload}.")
                     if request_context is not None:
-                        request_context.record_routing(attempt_index, route_target="error")
+                        request_context.record_routing(
+                            route_target="error", retry_count=retry_count
+                        )
                     return False
 
                 await response.prepare(web_request)
@@ -1349,15 +1264,16 @@ class GpuPriorityProxy:
                     await response.write(chunk)
                 await response.write_eof()
                 if request_context is not None:
-                    request_context.record_routing(attempt_index, route_target=upstream_role)
-        except asyncio.CancelledError:
-            is_cancelled = True
-            raise
+                    request_context.record_routing(
+                        route_target=upstream_role, retry_count=retry_count
+                    )
         except Exception as e:
             upstream_error = str(e)
             _logger.error("Error during http forwarding. URL: %s. Error: %s.", url, e)
             if request_context is not None:
-                request_context.record_routing(attempt_index, route_target="error")
+                request_context.record_routing(
+                    route_target="error", retry_count=retry_count
+                )
             if commit_on_error:
                 await self._fail_immediately(
                     web_request,
@@ -1366,10 +1282,8 @@ class GpuPriorityProxy:
                     str(e),
                 )
         finally:
-            if attempt_context is not None:
-                attempt_context.notify_upstream_end(
-                    upstream_status, upstream_error, is_cancelled
-                )
+            if request_context is not None:
+                request_context.record_call_end(retry_count, upstream_error)
         return is_client_prepared
 
     async def _relay_ws(
@@ -1404,7 +1318,6 @@ class GpuPriorityProxy:
 
         session = self._get_session(service_name)
         request_context = get_request_trace_context()
-        attempt_index = _get_current_attempt_index()
         is_client_prepared = False
         url = url.rstrip("/") + path
         try:
@@ -1414,13 +1327,13 @@ class GpuPriorityProxy:
                 await response.prepare(request)
                 is_client_prepared = True
                 if request_context is not None:
-                    request_context.record_routing(attempt_index, route_target=upstream_role)
+                    request_context.record_routing(route_target=upstream_role)
                 await self._bidirectional_websocket_relay(response, ws_server)
                 if not response.closed:
                     await response.close()
         except WSServerHandshakeError as e:
             if request_context is not None:
-                request_context.record_routing(attempt_index, route_target="error")
+                request_context.record_routing(route_target="error")
             if commit_on_error:
                 status_code = e.status
                 reason = e.message
@@ -1429,7 +1342,7 @@ class GpuPriorityProxy:
         except Exception as e:
             _logger.error("Error during ws relay. URL: %s. Error: %s.", url, e)
             if not is_client_prepared and request_context is not None:
-                request_context.record_routing(attempt_index, route_target="error")
+                request_context.record_routing(route_target="error")
             if is_client_prepared and not response.closed:
                 await response.close()
             elif commit_on_error:
@@ -1514,14 +1427,6 @@ class GpuPriorityProxy:
                 "Service Unavailable",
             )
 
-    @staticmethod
-    def _record_fallback_triggered() -> None:
-        request_context = get_request_trace_context()
-        if request_context is not None:
-            request_context.record_routing(
-                _get_current_attempt_index(), has_fallback_triggered=True
-            )
-
     async def _forward_with_fallback(
         self,
         web_request: web.Request,
@@ -1548,6 +1453,8 @@ class GpuPriorityProxy:
         async def send_backup(url: str, commit: bool) -> bool:
             return await send_for_role(url, commit, backup_role)
 
+        request_context = get_request_trace_context()
+        llm_request = request_context.llm_request if request_context is not None else None
         result = await self._attempt_forward(
             target_url,
             on_target_attempt,
@@ -1559,8 +1466,8 @@ class GpuPriorityProxy:
         )
         if result or response.prepared:
             return result
-        if backup_url is not None:
-            self._record_fallback_triggered()
+        if backup_url is not None and request_context is not None:
+            request_context.record_fallback(llm_request)
         return await self._attempt_forward(
             backup_url,
             on_backup_attempt,
