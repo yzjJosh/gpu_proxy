@@ -113,6 +113,10 @@ The baseline already contains a few pre-approved `coding.skip-lint` notes (e.g. 
 
 2. **Code review** — once lint passes, invoke the **code-review** skill to perform a code review of all changes before considering the work complete.
 
+## Documentation
+
+Put all new docs, including design docs, in the `docs/` folder. Design docs go in `docs/technical-design/`. Do not create other top-level folders for docs, such as `technical-design/`, even if a skill defaults to one. Git ignores `docs/`, so do not commit these files. The tracked user guide stays in `README.md` and `guide/`.
+
 ## Error Handling
 
 Classify errors by recoverability and pick the matching failure mode:
