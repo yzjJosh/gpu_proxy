@@ -10,6 +10,7 @@ from app.responses import (
     CaptureResponse,
     MutatingStreamResponse,
     MutatingWebSocketResponse,
+    disconnect_client,
     identity_mutator,
 )
 
@@ -84,6 +85,33 @@ async def test_capture_keeps_mutated_headers_and_chunks() -> None:
     await response.write_eof(b"last")
     await response.write_eof(b"ignored")
     assert [chunk async for chunk in response.iter_chunks()] == [b"FIRST", b"LAST"]
+
+
+@pytest.mark.parametrize("is_body_complete", [True, False])
+async def test_capture_closed_before_its_end_is_cut_off(is_body_complete: bool) -> None:
+    """Closing a response marks it as cut off when its body is not complete."""
+    response = CaptureResponse()
+    await response.prepare(make_mocked_request("GET", "/"))
+    await response.write(b"chunk")
+    if is_body_complete:
+        await response.write_eof()
+    await response.close()
+    assert response.is_cut_off is not is_body_complete
+    assert [chunk async for chunk in response.iter_chunks()] == [b"chunk"]
+
+
+@pytest.mark.parametrize(
+    "response,abort_count",
+    [(MutatingStreamResponse(identity_mutator), 1), (CaptureResponse(), 0)],
+    ids=["client_response", "captured_response"],
+)
+def test_disconnect_client_leaves_captured_responses_connected(
+    response: MutatingStreamResponse | CaptureResponse, abort_count: int
+) -> None:
+    """Only a response that goes to the client breaks the connection."""
+    transport = Mock()
+    disconnect_client(make_mocked_request("GET", "/", transport=transport), response)
+    assert transport.abort.call_count == abort_count
 
 
 @pytest.mark.parametrize("is_closing", [False, True])

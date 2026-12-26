@@ -16,6 +16,7 @@ __all__ = [
     "MutatingStreamResponse",
     "MutatingWebSocketResponse",
     "CaptureResponse",
+    "disconnect_client",
     "identity_mutator",
 ]
 
@@ -228,6 +229,7 @@ class CaptureResponse(AbstractMutatingResponse):
         super().__init__()
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._eof: bool = False
+        self._is_cut_off: bool = False
         self._prepared: bool = False
         self._prepared_ready: asyncio.Event = asyncio.Event()
         self.headers["Content-Type"] = "text/event-stream"
@@ -250,6 +252,11 @@ class CaptureResponse(AbstractMutatingResponse):
     def prepared(self) -> bool:
         """Whether the response is ready."""
         return self._prepared
+
+    @property
+    def is_cut_off(self) -> bool:
+        """Whether the response was closed before its body was complete."""
+        return self._is_cut_off
 
     @property
     def reason(self) -> str:
@@ -292,6 +299,8 @@ class CaptureResponse(AbstractMutatingResponse):
 
     async def close(self) -> None:
         """Finish the captured response."""
+        if not self._eof:
+            self._is_cut_off = True
         await self.write_eof()
 
     @override
@@ -313,3 +322,15 @@ class CaptureResponse(AbstractMutatingResponse):
             if chunk is None:
                 break
             yield chunk
+
+
+def disconnect_client(request: web.Request, response: AbstractMutatingResponse) -> None:
+    """Break the client connection, unless the response is captured.
+
+    Args:
+        request: The client request.
+        response: The response that cannot be completed.
+    """
+    # A captured response does not own the client connection.
+    if not isinstance(response, CaptureResponse) and request.transport is not None:
+        request.transport.abort()

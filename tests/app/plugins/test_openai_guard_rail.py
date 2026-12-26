@@ -1147,7 +1147,7 @@ class TestForwardWithoutPrepare:
 
 class TestForwardCrashHang:
     async def test_forward_crash_without_write_eof_does_not_hang(self) -> None:
-        """If forward crashes after prepare/write but before write_eof, relay must not hang."""
+        """A forward that crashes midway fails without a hang or a clean end."""
         plugin = OpenAIGuardRail({})
         client = _make_client_response()
 
@@ -1166,7 +1166,9 @@ class TestForwardCrashHang:
             _drive_result(plugin, mock_forward, client),
             timeout=5,
         )
-        assert result is True
+        assert result is False
+        assert extract_sse_field(_written(client)) == "ok"
+        client.write_eof.assert_not_called()
 
 
 class TestStreamValidationAndRetry:

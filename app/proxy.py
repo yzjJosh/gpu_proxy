@@ -26,6 +26,7 @@ from app.responses import (
     AbstractMutatingResponse,
     MutatingStreamResponse,
     MutatingWebSocketResponse,
+    disconnect_client,
     identity_mutator,
 )
 from app.gpu_monitor import ClockProtocol, GpuMonitor
@@ -1196,9 +1197,8 @@ class GpuPriorityProxy:
     ) -> bool:
         """Proxy a request to the given URL using the passed response object.
 
-        Returns True once the whole upstream response is relayed. If the body
-        breaks after the client response has started, the client connection is
-        aborted and the result is False.
+        Returns True once the whole upstream response is relayed, and False if
+        it fails. A client that already got part of the body is disconnected.
         """
         loopback_result = await self._handle_loopback(
             url,
@@ -1286,12 +1286,8 @@ class GpuPriorityProxy:
                     _HTTP_SERVICE_UNAVAILABLE,
                     str(e),
                 )
-            # Returning normally would end the body cleanly, so the client would
-            # take the partial body as complete. A captured response is skipped
-            # because its client connection still serves the caller.
-            if is_client_prepared and isinstance(response, MutatingStreamResponse):
-                if web_request.transport is not None:
-                    web_request.transport.abort()
+            if is_client_prepared:
+                disconnect_client(web_request, response)
             return False
         finally:
             if request_context is not None:

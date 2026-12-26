@@ -9,7 +9,7 @@ from typing import AsyncIterator, Awaitable, Callable, Iterable, NamedTuple, Sel
 from urllib.parse import urlparse
 
 from app.config import ConfigError, ServiceConfig
-from app.responses import AbstractMutatingResponse, CaptureResponse
+from app.responses import AbstractMutatingResponse, CaptureResponse, disconnect_client
 
 import aiohttp.web as web
 import gpu_proxy_loop_detector
@@ -830,7 +830,7 @@ class _Session:
             resumption_state if resumption_state is not None else _ResumptionState()
         )
         self._dedup_exclusions: list[_DedupExclusion] = dedup_exclusions or []
-        self.is_ok = False
+        self.is_ok = self.is_answer_cut_off = False
         self.prepared = False
         self._upstream_streaming = False
         self._has_finish_reason = False
@@ -1588,7 +1588,7 @@ class OpenAIGuardRail(PluginBase):
             response: The StreamResponse to write the validated output to.
 
         Returns:
-            True if upstream returned 200, False otherwise.
+            True if upstream returned 200 with a whole body, False otherwise.
         """
         _logger.debug("[OpenAIGuardRail] Intercepting %s", path)
         api_format = self._select_api_format(path)
@@ -1610,6 +1610,9 @@ class OpenAIGuardRail(PluginBase):
             result = await self._run_retry_loop(
                 headers, body, path, web_request, forward, session, api_format
             )
+            if session.is_answer_cut_off:
+                disconnect_client(web_request, response)
+                return False
             await session.flush()
             if session.is_ok:
                 self._push_resumption_state(session.resumption_state())
@@ -1683,6 +1686,10 @@ class OpenAIGuardRail(PluginBase):
                     updates = parsed_event.updates
                     raw_bytes_owner_index = parsed_event.raw_bytes_owner_index
                 await session.on_delta(updates, raw_bytes_owner_index, raw_bytes)
+            # A failed retry does not repair an answer that was cut off.
+            session.is_answer_cut_off = capture.is_cut_off or (
+                session.is_answer_cut_off and not is_ok
+            )
             await session.on_finish()
             _logger.debug("[OpenAIGuardRail] Relay complete, events=%s", event_count)
 

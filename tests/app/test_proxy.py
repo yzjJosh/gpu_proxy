@@ -19,6 +19,7 @@ from typing import AsyncIterator, Awaitable, Callable, Iterator, Optional, overr
 
 import pytest
 from aiohttp import (
+    ClientError,
     ClientPayloadError,
     ClientResponse,
     ClientSession,
@@ -69,7 +70,6 @@ from tests.app.conftest import (
     sse_delta_content,
     sse_done,
     sse_event,
-    sse_reasoning,
     sse_tool_call_null_fields,
     sse_usage,
 )
@@ -168,7 +168,7 @@ class ScriptedReply:
     body: bytes
     status: int = HTTP_OK
     delay: float = 0.0
-    drops_connection: bool = False
+    should_drop_connection: bool = False
 
 
 class UpstreamServer:
@@ -185,7 +185,7 @@ class UpstreamServer:
         self.chunk_gap: float = 0.0
         self.scripted_replies: list[ScriptedReply] = []
         self.response_delay: float = 0.0
-        self.drops_connection: bool = False
+        self.should_drop_connection: bool = False
         self.reject_websocket: bool = False
         self.ws_greeting: Optional[str] = None
         self.ws_close_after: Optional[int] = None
@@ -228,12 +228,12 @@ class UpstreamServer:
         if self.scripted_replies:
             reply = self.scripted_replies.pop(0)
             self.status, self.chunks, self.response_delay = reply.status, [reply.body], reply.delay
-            self.drops_connection = reply.drops_connection
+            self.should_drop_connection = reply.should_drop_connection
         if self.response_delay:
             await asyncio.sleep(self.response_delay)
         if self.chunks:
             return await self._stream_chunks(request)
-        if self.drops_connection:
+        if self.should_drop_connection:
             request.transport.close()
         return web.Response(
             status=self.status, body=self.body, content_type=self.content_type,
@@ -250,7 +250,7 @@ class UpstreamServer:
             await response.write(chunk)
             if self.chunk_gap:
                 await asyncio.sleep(self.chunk_gap)
-        if self.drops_connection:
+        if self.should_drop_connection:
             request.transport.close()
             return response
         await response.write_eof()
@@ -2137,7 +2137,7 @@ class TestBrokenUpstreamBody:
         return harness
 
     @pytest.mark.parametrize(
-        ("response_headers", "drops_connection", "chunk_gap"),
+        ("response_headers", "should_drop_connection", "chunk_gap"),
         [
             pytest.param({}, True, 0.0, id="chunked_break"),
             pytest.param({"Content-Length": "100"}, True, 0.0, id="content_length_break"),
@@ -2150,13 +2150,13 @@ class TestBrokenUpstreamBody:
         target: UpstreamServer,
         backup: UpstreamServer,
         response_headers: dict[str, str],
-        drops_connection: bool,
+        should_drop_connection: bool,
         chunk_gap: float,
     ) -> None:
         """The client gets the partial body, then an error, and nothing is resent."""
         target.chunks = [b"partial"]
         target.response_headers = response_headers
-        target.drops_connection = drops_connection
+        target.should_drop_connection = should_drop_connection
         target.chunk_gap = chunk_gap
 
         async with streaming_service.stream(
@@ -2179,7 +2179,7 @@ class TestBrokenUpstreamBody:
     ) -> None:
         """A complete stream after a broken one still ends cleanly at the target."""
         target.scripted_replies = [
-            ScriptedReply(b"partial", drops_connection=True),
+            ScriptedReply(b"partial", should_drop_connection=True),
             ScriptedReply(b"complete"),
         ]
         with pytest.raises(ClientPayloadError):
@@ -2193,7 +2193,7 @@ class TestBrokenUpstreamBody:
         self, gpu_service: ProxyHarness, target: UpstreamServer, backup: UpstreamServer
     ) -> None:
         """The backup still answers when the target fails before the response starts."""
-        target.drops_connection = True
+        target.should_drop_connection = True
         backup.body = b"from backup"
         reply = await gpu_service.send("/v1/completions", "svc.local", "POST", b"{}")
         assert reply.status == HTTP_OK
@@ -2204,40 +2204,195 @@ class TestBrokenUpstreamBody:
         self, gpu_service: ProxyHarness, target: UpstreamServer, backup: UpstreamServer
     ) -> None:
         """A backup that fails mid-body is recorded as a backup failure."""
-        target.drops_connection = True
+        target.should_drop_connection = True
         backup.chunks = [b"partial"]
-        backup.drops_connection = True
+        backup.should_drop_connection = True
         with pytest.raises(ClientPayloadError):
             await gpu_service.send("/v1/completions", "svc.local", "POST", b"{}")
         assert len(await gpu_service.wait_for_events("backup_failed", "svc")) == 1
 
-    async def test_guard_rail_retries_a_broken_answer_on_the_same_client(
-        self, start_with_plugins: StartWithPlugins, target: UpstreamServer
+
+def _build_unfinished_answer(wire: Wire, *pieces: tuple) -> bytes:
+    """Build the start of an answer that never reaches its final events."""
+    attempt = wire.attempt("r1")
+    return attempt.start() + attempt.pieces(pieces)
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "no_stream"])
+class TestBrokenGuardRailAnswer:
+    """A guard railed client never takes a cut off answer as a whole one."""
+
+    @staticmethod
+    async def _start_guarded_service(
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        is_final_output_forced: bool,
+    ) -> ProxyHarness:
+        """Start a proxy with one guard railed service."""
+        service = replace(
+            make_service("svc", target.url), gpu_routes=["/v1"], plugins=["guard"]
+        )
+        entry = plugin_entry(
+            "guard", "OpenAIGuardRail", force_final_output=is_final_output_forced
+        )
+        harness, _ = await start_with_plugins([service], [entry], [OpenAIGuardRail])
+        await harness.wait_for_poll()
+        return harness
+
+    @staticmethod
+    async def _ask(
+        harness: ProxyHarness, wire: Wire, stream: bool, host: str = "svc.local"
+    ) -> Reply:
+        """Send one user message and read the whole reply."""
+        body = wire.request([{"role": "user", "content": "hi"}], stream)
+        return await harness.send(wire.path, host, "POST", body)
+
+    @staticmethod
+    def _read_answer(wire: Wire, reply: Reply, stream: bool) -> str:
+        """Read the answer text of a streamed or plain reply."""
+        if stream:
+            return wire.content_of(reply.body)
+        data = json.loads(reply.body)
+        if wire is CHAT_WIRE:
+            return data["choices"][0]["message"]["content"]
+        return data["output"][-1]["content"][0]["text"]
+
+    @pytest.mark.parametrize("kind", ["content", "reasoning"])
+    async def test_broken_answer_breaks_the_client_connection(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        wire: Wire,
+        stream: bool,
+        kind: str,
     ) -> None:
-        """A captured answer that breaks leaves the client connected for the retry."""
-        svc = replace(
-            make_service("svc", target.url),
-            gpu_routes=[CHAT_WIRE.path],
-            plugins=["guard"],
+        """A cut off answer fails, and the next request still works."""
+        harness = await self._start_guarded_service(start_with_plugins, target, False)
+        target.scripted_replies = [
+            ScriptedReply(
+                _build_unfinished_answer(wire, (kind, "partial")),
+                should_drop_connection=True,
+            ),
+            ScriptedReply(wire.reply("r2", ("content", "answer"))),
+        ]
+        with pytest.raises(ClientError):
+            await self._ask(harness, wire, stream)
+        assert len(target.requests) == 1
+        assert len(await harness.wait_for_events("target_failed", "svc")) == 1
+        assert await harness.wait_for_in_flight("svc", 0) == 0
+
+        reply = await self._ask(harness, wire, stream)
+        assert reply.status == HTTP_OK
+        assert self._read_answer(wire, reply, stream) == "answer"
+
+    async def test_broken_error_body_breaks_the_client_connection(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        stream: bool,
+    ) -> None:
+        """A cut off error body is not passed off as complete."""
+        harness = await self._start_guarded_service(start_with_plugins, target, False)
+        target.scripted_replies = [
+            ScriptedReply(b'{"error":', HTTP_NOT_FOUND, should_drop_connection=True)
+        ]
+        with pytest.raises(ClientError):
+            await self._ask(harness, CHAT_WIRE, stream)
+
+    async def test_retry_that_recovers_gives_a_complete_answer(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        wire: Wire,
+        stream: bool,
+    ) -> None:
+        """The client stays connected and gets the answer of the retry."""
+        harness = await self._start_guarded_service(start_with_plugins, target, True)
+        target.scripted_replies = [
+            ScriptedReply(
+                _build_unfinished_answer(wire, ("reasoning", "thinking")),
+                should_drop_connection=True,
+            ),
+            ScriptedReply(wire.reply("r2", ("content", "answer"))),
+        ]
+        reply = await self._ask(harness, wire, stream)
+        assert reply.status == HTTP_OK
+        assert self._read_answer(wire, reply, stream) == "answer"
+        assert len(target.requests) == 2
+        assert len(await harness.events("target_failed", "svc")) == 1
+
+    @pytest.mark.parametrize(
+        "failed_retry",
+        [
+            pytest.param(
+                ScriptedReply(
+                    _build_unfinished_answer(CHAT_WIRE, ("reasoning", "thinking")),
+                    should_drop_connection=True,
+                ),
+                id="broken_again",
+            ),
+            pytest.param(
+                ScriptedReply(b"no answer", HTTP_INTERNAL_SERVER_ERROR), id="server_error"
+            ),
+        ],
+    )
+    async def test_retry_that_fails_breaks_the_client_connection(
+        self,
+        start_with_plugins: StartWithPlugins,
+        target: UpstreamServer,
+        stream: bool,
+        failed_retry: ScriptedReply,
+    ) -> None:
+        """A cut off answer that neither retry repairs fails for the client."""
+        harness = await self._start_guarded_service(start_with_plugins, target, True)
+        target.scripted_replies = [
+            ScriptedReply(
+                _build_unfinished_answer(CHAT_WIRE, ("reasoning", "thinking")),
+                should_drop_connection=True,
+            ),
+            failed_retry,
+            failed_retry,
+        ]
+        with pytest.raises(ClientError):
+            await self._ask(harness, CHAT_WIRE, stream)
+        assert len(target.requests) == 3
+        assert len(await harness.wait_for_events("target_failed", "svc")) == 3
+
+    async def test_outer_guard_rail_retries_after_an_inner_one_breaks(
+        self,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        tmp_path: Path,
+        stream: bool,
+    ) -> None:
+        """A broken inner service leaves the client connected for the outer retry."""
+        port = free_port()
+        outer = replace(
+            make_service("outer", f"http://inner.local:{port}"),
+            external=True,
+            plugins=["retrying_guard"],
         )
-        harness, _ = await start_with_plugins(
-            [svc],
-            [plugin_entry("guard", "OpenAIGuardRail", force_final_output=True)],
-            [OpenAIGuardRail],
+        inner = replace(
+            make_service("inner", target.url), gpu_routes=["/v1"], plugins=["guard"]
         )
+        entries = [
+            plugin_entry("retrying_guard", "OpenAIGuardRail", force_final_output=True),
+            plugin_entry("guard", "OpenAIGuardRail"),
+        ]
+        config = make_config([outer, inner], port, plugins=entries)
+        manager = PluginManager(str(tmp_path), config, test_plugins=[OpenAIGuardRail])
+        harness = await start_proxy(config, manager)
         await harness.wait_for_poll()
         target.scripted_replies = [
-            ScriptedReply(sse_reasoning("r1", "thinking"), drops_connection=True),
+            ScriptedReply(
+                _build_unfinished_answer(CHAT_WIRE, ("reasoning", "thinking")),
+                should_drop_connection=True,
+            ),
             ScriptedReply(CHAT_WIRE.reply("r2", ("content", "answer"))),
         ]
-        reply = await harness.send(
-            CHAT_WIRE.path,
-            "svc.local",
-            "POST",
-            CHAT_WIRE.request([{"role": "user", "content": "hi"}]),
-        )
+        reply = await self._ask(harness, CHAT_WIRE, stream, "outer.local")
         assert reply.status == HTTP_OK
-        assert CHAT_WIRE.content_of(reply.body) == "answer"
+        assert self._read_answer(CHAT_WIRE, reply, stream) == "answer"
         assert len(target.requests) == 2
 
 
