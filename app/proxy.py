@@ -1194,7 +1194,12 @@ class GpuPriorityProxy:
         commit_on_error: bool = True,
         upstream_role: str = "target",
     ) -> bool:
-        """Proxy a request to the given URL using the passed response object."""
+        """Proxy a request to the given URL using the passed response object.
+
+        Returns True once the whole upstream response is relayed. If the body
+        breaks after the client response has started, the client connection is
+        aborted and the result is False.
+        """
         loopback_result = await self._handle_loopback(
             url,
             host,
@@ -1281,10 +1286,17 @@ class GpuPriorityProxy:
                     _HTTP_SERVICE_UNAVAILABLE,
                     str(e),
                 )
+            # Returning normally would end the body cleanly, so the client would
+            # take the partial body as complete. A captured response is skipped
+            # because its client connection still serves the caller.
+            if is_client_prepared and isinstance(response, MutatingStreamResponse):
+                if web_request.transport is not None:
+                    web_request.transport.abort()
+            return False
         finally:
             if request_context is not None:
                 request_context.record_call_end(retry_count, upstream_error)
-        return is_client_prepared
+        return True
 
     async def _relay_ws(
         self,

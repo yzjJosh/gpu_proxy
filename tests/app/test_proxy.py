@@ -19,6 +19,7 @@ from typing import AsyncIterator, Awaitable, Callable, Iterator, Optional, overr
 
 import pytest
 from aiohttp import (
+    ClientPayloadError,
     ClientResponse,
     ClientSession,
     ClientTimeout,
@@ -68,6 +69,7 @@ from tests.app.conftest import (
     sse_delta_content,
     sse_done,
     sse_event,
+    sse_reasoning,
     sse_tool_call_null_fields,
     sse_usage,
 )
@@ -125,6 +127,7 @@ BRIEF_QUEUE_WAIT = 0.3
 IMPATIENT_QUEUE_WAIT = 0.1
 SLOW_CHUNK_GAP = 0.2
 BRIEF_CHUNK_GAP = 0.05
+BRIEF_READ_TIMEOUT = 0.2
 UPTIME_STEP = 1.1
 
 NOOP_COMMAND = "/bin/true {container}"
@@ -165,6 +168,7 @@ class ScriptedReply:
     body: bytes
     status: int = HTTP_OK
     delay: float = 0.0
+    drops_connection: bool = False
 
 
 class UpstreamServer:
@@ -181,6 +185,7 @@ class UpstreamServer:
         self.chunk_gap: float = 0.0
         self.scripted_replies: list[ScriptedReply] = []
         self.response_delay: float = 0.0
+        self.drops_connection: bool = False
         self.reject_websocket: bool = False
         self.ws_greeting: Optional[str] = None
         self.ws_close_after: Optional[int] = None
@@ -223,10 +228,13 @@ class UpstreamServer:
         if self.scripted_replies:
             reply = self.scripted_replies.pop(0)
             self.status, self.chunks, self.response_delay = reply.status, [reply.body], reply.delay
+            self.drops_connection = reply.drops_connection
         if self.response_delay:
             await asyncio.sleep(self.response_delay)
         if self.chunks:
             return await self._stream_chunks(request)
+        if self.drops_connection:
+            request.transport.close()
         return web.Response(
             status=self.status, body=self.body, content_type=self.content_type,
             headers=self.response_headers,
@@ -242,6 +250,9 @@ class UpstreamServer:
             await response.write(chunk)
             if self.chunk_gap:
                 await asyncio.sleep(self.chunk_gap)
+        if self.drops_connection:
+            request.transport.close()
+            return response
         await response.write_eof()
         return response
 
@@ -2099,6 +2110,135 @@ class TestWebSocketProxying:
             await ws.send_str("hi")
             assert (await ws.receive()).data == "backup:hi"
         assert (await gpu_service.routing("svc"))["backup"] == 1
+
+
+class TestBrokenUpstreamBody:
+    """A body that fails after the client response has started is not passed off as complete."""
+
+    @pytest.fixture(params=[True, False], ids=["with_backup", "without_backup"])
+    async def streaming_service(
+        self,
+        request: pytest.FixtureRequest,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        backup: UpstreamServer,
+    ) -> ProxyHarness:
+        """Proxy with one GPU-routed service and a short upstream read timeout."""
+        svc = replace(
+            make_service("svc", target.url),
+            gpu_routes=["/v1/completions"],
+            backup=backup.url if request.param else None,
+        )
+        config = replace(
+            make_config([svc], free_port()), sock_read_timeout=BRIEF_READ_TIMEOUT
+        )
+        harness = await start_proxy(config)
+        await harness.wait_for_poll()
+        return harness
+
+    @pytest.mark.parametrize(
+        ("response_headers", "drops_connection", "chunk_gap"),
+        [
+            pytest.param({}, True, 0.0, id="chunked_break"),
+            pytest.param({"Content-Length": "100"}, True, 0.0, id="content_length_break"),
+            pytest.param({}, False, STALLED_RESPONSE, id="read_timeout"),
+        ],
+    )
+    async def test_client_connection_breaks_and_failure_is_recorded(
+        self,
+        streaming_service: ProxyHarness,
+        target: UpstreamServer,
+        backup: UpstreamServer,
+        response_headers: dict[str, str],
+        drops_connection: bool,
+        chunk_gap: float,
+    ) -> None:
+        """The client gets the partial body, then an error, and nothing is resent."""
+        target.chunks = [b"partial"]
+        target.response_headers = response_headers
+        target.drops_connection = drops_connection
+        target.chunk_gap = chunk_gap
+
+        async with streaming_service.stream(
+            "/v1/completions", "svc.local", "POST"
+        ) as response:
+            assert response.status == HTTP_OK
+            assert await response.content.readexactly(len(b"partial")) == b"partial"
+            with pytest.raises(ClientPayloadError):
+                await asyncio.wait_for(response.content.read(), SETTLE_TIMEOUT)
+
+        assert len(await streaming_service.wait_for_events("target_failed", "svc")) == 1
+        assert await streaming_service.wait_for_in_flight("svc", 0) == 0
+        assert (await streaming_service.service("svc"))["is_healthy"] is True
+        assert (await streaming_service.routing("svc"))["target"] == 1
+        assert len(target.requests) == 1
+        assert backup.requests == []
+
+    async def test_proxy_serves_the_next_request(
+        self, streaming_service: ProxyHarness, target: UpstreamServer
+    ) -> None:
+        """A complete stream after a broken one still ends cleanly at the target."""
+        target.scripted_replies = [
+            ScriptedReply(b"partial", drops_connection=True),
+            ScriptedReply(b"complete"),
+        ]
+        with pytest.raises(ClientPayloadError):
+            await streaming_service.send("/v1/completions", "svc.local", "POST", b"{}")
+        reply = await streaming_service.send("/v1/completions", "svc.local", "POST", b"{}")
+        assert reply.status == HTTP_OK
+        assert reply.body == b"complete"
+        assert len(await streaming_service.events("target_failed", "svc")) == 1
+
+    async def test_break_before_headers_falls_back_to_backup(
+        self, gpu_service: ProxyHarness, target: UpstreamServer, backup: UpstreamServer
+    ) -> None:
+        """The backup still answers when the target fails before the response starts."""
+        target.drops_connection = True
+        backup.body = b"from backup"
+        reply = await gpu_service.send("/v1/completions", "svc.local", "POST", b"{}")
+        assert reply.status == HTTP_OK
+        assert reply.body == b"from backup"
+        assert len(await gpu_service.events("target_failed", "svc")) == 1
+
+    async def test_broken_backup_body_breaks_the_client_connection(
+        self, gpu_service: ProxyHarness, target: UpstreamServer, backup: UpstreamServer
+    ) -> None:
+        """A backup that fails mid-body is recorded as a backup failure."""
+        target.drops_connection = True
+        backup.chunks = [b"partial"]
+        backup.drops_connection = True
+        with pytest.raises(ClientPayloadError):
+            await gpu_service.send("/v1/completions", "svc.local", "POST", b"{}")
+        assert len(await gpu_service.wait_for_events("backup_failed", "svc")) == 1
+
+    async def test_guard_rail_retries_a_broken_answer_on_the_same_client(
+        self, start_with_plugins: StartWithPlugins, target: UpstreamServer
+    ) -> None:
+        """A captured answer that breaks leaves the client connected for the retry."""
+        svc = replace(
+            make_service("svc", target.url),
+            gpu_routes=[CHAT_WIRE.path],
+            plugins=["guard"],
+        )
+        harness, _ = await start_with_plugins(
+            [svc],
+            [plugin_entry("guard", "OpenAIGuardRail", force_final_output=True)],
+            [OpenAIGuardRail],
+        )
+        await harness.wait_for_poll()
+        target.scripted_replies = [
+            ScriptedReply(sse_reasoning("r1", "thinking"), drops_connection=True),
+            ScriptedReply(CHAT_WIRE.reply("r2", ("content", "answer"))),
+        ]
+        reply = await harness.send(
+            CHAT_WIRE.path,
+            "svc.local",
+            "POST",
+            CHAT_WIRE.request([{"role": "user", "content": "hi"}]),
+        )
+        assert reply.status == HTTP_OK
+        assert CHAT_WIRE.content_of(reply.body) == "answer"
+        assert len(target.requests) == 2
 
 
 class TestStreaming:
