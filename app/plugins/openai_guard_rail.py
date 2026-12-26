@@ -1678,6 +1678,9 @@ class OpenAIGuardRail(PluginBase):
             async for parsed_json, raw_bytes in _iter_openai_sse_events(
                 capture.iter_chunks()
             ):
+                # A cut off body can end in the middle of an event.
+                if capture.is_cut_off and parsed_json is None:
+                    continue
                 event_count += 1
                 updates: list[dict] = []
                 raw_bytes_owner_index: int | None = None

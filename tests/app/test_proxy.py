@@ -67,6 +67,7 @@ from tests.app.conftest import (
     extract_sse_field,
     find_spans_by_name,
     format_parent_span_id_hex,
+    parse_sse_payloads,
     sse_delta_content,
     sse_done,
     sse_event,
@@ -2249,8 +2250,9 @@ class TestBrokenGuardRailAnswer:
 
     @staticmethod
     def _read_answer(wire: Wire, reply: Reply, stream: bool) -> str:
-        """Read the answer text of a streamed or plain reply."""
+        """Read the answer text of a reply whose events are all valid JSON."""
         if stream:
+            assert len(parse_sse_payloads(reply.body)) == reply.body.count(b"data: ")
             return wire.content_of(reply.body)
         data = json.loads(reply.body)
         if wire is CHAT_WIRE:
@@ -2299,18 +2301,21 @@ class TestBrokenGuardRailAnswer:
         with pytest.raises(ClientError):
             await self._ask(harness, CHAT_WIRE, stream)
 
+    @pytest.mark.parametrize("missing_byte_count", [0, 1, 2, 7, 30])
     async def test_retry_that_recovers_gives_a_complete_answer(
         self,
         start_with_plugins: StartWithPlugins,
         target: UpstreamServer,
         wire: Wire,
         stream: bool,
+        missing_byte_count: int,
     ) -> None:
-        """The client stays connected and gets the answer of the retry."""
+        """The client gets the retry's answer, even after a break inside an event."""
         harness = await self._start_guarded_service(start_with_plugins, target, True)
+        whole_events = _build_unfinished_answer(wire, ("reasoning", "thinking"))
         target.scripted_replies = [
             ScriptedReply(
-                _build_unfinished_answer(wire, ("reasoning", "thinking")),
+                whole_events[: len(whole_events) - missing_byte_count],
                 should_drop_connection=True,
             ),
             ScriptedReply(wire.reply("r2", ("content", "answer"))),
