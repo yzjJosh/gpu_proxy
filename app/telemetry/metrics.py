@@ -25,11 +25,12 @@ _METER_NAME = "gpu_proxy"
 
 @dataclass(frozen=True)
 class ContainerMetricSnapshot:
-    """VRAM usage for one container at snapshot time."""
+    """VRAM and GPU utilization for one container at snapshot time."""
 
     container: str
     service: str
     vram_mib: int
+    gpu_util_pct: int = 0
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class MetricsSnapshot:
     services: tuple[ServiceMetricSnapshot, ...]
     wait_queue_depth: int
     wait_queue_waiters: int
+    pstate: int | None = None
 
 
 _snapshot_lock = threading.Lock()
@@ -121,7 +123,7 @@ class _ScalarGaugeSpec(NamedTuple):
     metric_name: str
     unit: str
     description: str
-    read_value: Callable[[MetricsSnapshot], int | float]
+    read_value: Callable[[MetricsSnapshot], int | float | None]
 
 
 class _CallbackGaugeSpec(NamedTuple):
@@ -132,13 +134,34 @@ class _CallbackGaugeSpec(NamedTuple):
 
 
 def _build_gpu_scalar_callback(
-    read_value: Callable[[MetricsSnapshot], int | float],
+    read_value: Callable[[MetricsSnapshot], int | float | None],
 ) -> Callable[[CallbackOptions], Iterable[Observation]]:
     def _callback(_options: CallbackOptions) -> Iterable[Observation]:
         snapshot = _read_snapshot()
         if not _has_valid_gpu_sample(snapshot):
             return []
-        return [Observation(read_value(snapshot))]
+        value = read_value(snapshot)
+        if value is None:
+            return []
+        return [Observation(value)]
+
+    return _callback
+
+
+def _build_container_gauge_callback(
+    read_value: Callable[[ContainerMetricSnapshot], int | float],
+) -> Callable[[CallbackOptions], Iterable[Observation]]:
+    def _callback(_options: CallbackOptions) -> Iterable[Observation]:
+        snapshot = _read_snapshot()
+        if not _has_valid_gpu_sample(snapshot):
+            return []
+        return [
+            Observation(
+                read_value(entry),
+                {"container": entry.container, "service": entry.service},
+            )
+            for entry in snapshot.containers
+        ]
 
     return _callback
 
@@ -147,19 +170,6 @@ def _observe_gpu_poll_failed(_options: CallbackOptions) -> Iterable[Observation]
     snapshot = _read_snapshot()
     is_failed = not _has_valid_gpu_sample(snapshot)
     return [Observation(1 if is_failed else 0)]
-
-
-def _observe_container_vram(_options: CallbackOptions) -> Iterable[Observation]:
-    snapshot = _read_snapshot()
-    if not _has_valid_gpu_sample(snapshot):
-        return []
-    return [
-        Observation(
-            entry.vram_mib,
-            {"container": entry.container, "service": entry.service},
-        )
-        for entry in snapshot.containers
-    ]
 
 
 def _observe_service_in_flight(_options: CallbackOptions) -> Iterable[Observation]:
@@ -249,6 +259,12 @@ _GPU_SCALAR_SPECS: tuple[_ScalarGaugeSpec, ...] = (
         "GPU power draw in Watts.",
         lambda snapshot: snapshot.power_w,
     ),
+    _ScalarGaugeSpec(
+        "gpu_proxy.gpu.pstate",
+        "1",
+        "GPU performance state number, lower means higher performance.",
+        lambda snapshot: snapshot.pstate,
+    ),
 )
 
 _STATE_GAUGE_SPECS: tuple[_CallbackGaugeSpec, ...] = (
@@ -262,7 +278,13 @@ _STATE_GAUGE_SPECS: tuple[_CallbackGaugeSpec, ...] = (
         "gpu_proxy.container.vram_mib",
         "MiB",
         "VRAM used by each container in MiB.",
-        _observe_container_vram,
+        _build_container_gauge_callback(lambda entry: entry.vram_mib),
+    ),
+    _CallbackGaugeSpec(
+        "gpu_proxy.container.utilization_pct",
+        "%",
+        "GPU core utilization percentage per container.",
+        _build_container_gauge_callback(lambda entry: entry.gpu_util_pct),
     ),
     _CallbackGaugeSpec(
         "gpu_proxy.service.in_flight",

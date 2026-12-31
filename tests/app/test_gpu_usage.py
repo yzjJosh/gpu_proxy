@@ -308,7 +308,7 @@ class TestGpuStats:
             power_limit_w=reading.limit_w,
             gr_clock_mhz=reading.gr_clock_mhz,
             mem_clock_mhz=reading.mem_clock_mhz,
-            pstate=f"P{reading.pstate}",
+            pstate=reading.pstate,
             temperature_c=reading.temp_c,
         )
 
@@ -361,8 +361,8 @@ class TestGpuStats:
         assert stats.total_vram_mib == _TOTAL_VRAM_MIB
         assert stats.available_vram_mib == _TOTAL_VRAM_MIB - _USED_VRAM_MIB
 
-    async def test_missing_optional_readings_read_zero(self) -> None:
-        """Readings a GPU lacks come back as zero instead of failing the read."""
+    async def test_missing_optional_readings_fall_back(self) -> None:
+        """Readings a GPU lacks do not fail the read."""
         host = _host()
         host.gpu_util_pct = _BUSY_READING.util_pct
         host.power_limit_w = _BUSY_READING.limit_w
@@ -380,7 +380,27 @@ class TestGpuStats:
         stats, _ = await _read(host)
         assert (stats.gpu_utilization_pct, stats.power_limit_w) == (0, 0)
         assert (stats.gr_clock_mhz, stats.mem_clock_mhz) == (0, 0)
-        assert (stats.pstate, stats.temperature_c) == ("P0", 0)
+        assert (stats.pstate, stats.temperature_c) == (None, 0)
+
+    @pytest.mark.parametrize(
+        ("raw_pstate", "expected"),
+        [
+            (pynvml.NVML_PSTATE_0, 0),
+            (pynvml.NVML_PSTATE_15, 15),
+            (-1, None),
+            (pynvml.NVML_PSTATE_15 + 1, None),
+            (pynvml.NVML_PSTATE_UNKNOWN, None),
+        ],
+        ids=["p0", "p15", "negative", "above-max", "unknown"],
+    )
+    async def test_pstate_range_validation(
+        self, raw_pstate: int, expected: int | None
+    ) -> None:
+        """Only valid performance state numbers pass through, others become None."""
+        host = _host()
+        host.pstate = raw_pstate
+        stats, _ = await _read(host)
+        assert stats.pstate == expected
 
 
 class TestReaderLifecycle:

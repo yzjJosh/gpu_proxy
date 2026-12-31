@@ -42,7 +42,6 @@ _BUSY_UTIL_PCT = 10
 _BUSY_GR_CLOCK_MHZ = 1980
 _BUSY_MEM_CLOCK_MHZ = 3122
 _BUSY_PSTATE = 2
-_BUSY_PSTATE_NAME = "P2"
 
 _LLAMACPP_PID = 1200
 _CPAI_PID = 1300
@@ -205,6 +204,7 @@ class TestConvertStats:
         assert status.power_usage_w == _IDLE_POWER_W
         assert status.power_limit_w == _POWER_LIMIT_W
         assert status.temperature_c == _IDLE_TEMP_C
+        assert status.pstate == _IDLE_PSTATE
         assert status.poll_failed is False
         assert status.last_updated == _POLL_TIME
 
@@ -281,7 +281,12 @@ class TestConvertStats:
         )
         assert status.gr_clock_mhz == _BUSY_GR_CLOCK_MHZ
         assert status.mem_clock_mhz == _BUSY_MEM_CLOCK_MHZ
-        assert status.pstate == _BUSY_PSTATE_NAME
+        assert status.pstate == _BUSY_PSTATE
+
+    async def test_convert_unknown_pstate_is_none(self) -> None:
+        """An unknown performance state becomes None on GPUStatus."""
+        status = await _poll(_host(pstate=pynvml.NVML_PSTATE_UNKNOWN))
+        assert status.pstate is None
 
     async def test_convert_negative_system_vram_docker_exceeds_used(self) -> None:
         """System VRAM is allowed to go negative when containers exceed reported use."""

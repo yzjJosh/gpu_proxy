@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable, Iterator, Optional, override
 
+import pynvml
 import pytest
 from aiohttp import (
     ClientError,
@@ -301,6 +302,7 @@ class FakeGpu(FakeNvidiaHost):
         super().__init__(total_vram_mib=TOTAL_VRAM)
         self.available_vram_mib: int = TOTAL_VRAM
         self.containers: dict[str, int] = {}
+        self.container_utilization_pct: dict[str, int] = {}
         self.freed_by: dict[str, Path] = {}
 
     def occupy(
@@ -319,6 +321,7 @@ class FakeGpu(FakeNvidiaHost):
     def release_all(self, available_vram_mib: int = TOTAL_VRAM) -> None:
         """Report that no container holds VRAM any more."""
         self.containers = {}
+        self.container_utilization_pct = {}
         self.freed_by = {}
         self.available_vram_mib = available_vram_mib
 
@@ -353,7 +356,9 @@ class FakeGpu(FakeNvidiaHost):
                 pid=FIRST_CONTAINER_PID + index,
                 vram_mib=vram,
                 container=name,
-                sm_utilization_pct=self.gpu_util_pct,
+                sm_utilization_pct=self.container_utilization_pct.get(
+                    name, self.gpu_util_pct
+                ),
             )
             for index, (name, vram) in enumerate(self._held().items())
         ]
@@ -839,6 +844,7 @@ class TestDashboardData:
         fake_gpu.power_draw_w = 248.5
         fake_gpu.power_limit_w = 250.0
         fake_gpu.temperature_c = 70
+        fake_gpu.pstate = 3
         fake_gpu.occupy({"svc-container": PROBE_LOAD_MIB}, PROBE_FREE_MIB)
         data = await gpu_service.wait_for_dashboard(
             lambda snapshot: snapshot["gpu"]["gpu_util_pct"] == 75
@@ -846,6 +852,7 @@ class TestDashboardData:
         assert data["gpu"]["power_usage_w"] == 248.5
         assert data["gpu"]["power_limit_w"] == 250.0
         assert data["gpu"]["temperature_c"] == 70
+        assert data["gpu"]["pstate"] == "P3"
         assert data["gpu"]["total_vram_mib"] == TOTAL_VRAM
         assert data["gpu"]["available_vram_mib"] == PROBE_FREE_MIB
         assert data["gpu"]["docker_vram_mib"] == PROBE_LOAD_MIB
@@ -4320,13 +4327,24 @@ class TestProxyTelemetry:
         target: UpstreamServer,
         telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
     ) -> None:
-        """GPU updates publish container VRAM metrics tagging unknown containers as unmanaged."""
+        """GPU updates publish per container VRAM, per container utilization, and GPU pstate."""
         _, reader = telemetry_backends
-        service = make_service("llm", target.url)
-        harness = await start_proxy(make_config([service], free_port()))
+        llm = make_service("llm", target.url)
+        ocr = make_service("ocr", target.url)
+        harness = await start_proxy(make_config([llm, ocr], free_port()))
+        gpu_util_pct = 70
+        llm_util_pct = 42
+        unmanaged_util_pct = 15
+        expected_pstate = 3
+        harness.gpu.gpu_util_pct = gpu_util_pct
+        harness.gpu.container_utilization_pct = {
+            llm.container: llm_util_pct,
+            "unmanaged-worker": unmanaged_util_pct,
+        }
+        harness.gpu.pstate = expected_pstate
         harness.gpu.occupy(
             {
-                service.container: SMALL_LOAD_MIB,
+                llm.container: SMALL_LOAD_MIB,
                 "unmanaged-worker": OTHER_LOAD_MIB,
             }
         )
@@ -4334,12 +4352,50 @@ class TestProxyTelemetry:
 
         by_name = collect_metric_points(reader)
         assert by_name["gpu_proxy.gpu.poll_failed"] == [({}, 0)]
+        assert by_name["gpu_proxy.gpu.utilization_pct"] == [({}, gpu_util_pct)]
+        assert by_name["gpu_proxy.gpu.pstate"] == [({}, expected_pstate)]
         container_values = {
             (attrs["container"], attrs["service"]): value
             for attrs, value in by_name["gpu_proxy.container.vram_mib"]
         }
-        assert container_values[(service.container, "llm")] == SMALL_LOAD_MIB
+        assert container_values[(llm.container, "llm")] == SMALL_LOAD_MIB
+        assert container_values[(ocr.container, "ocr")] == 0
         assert container_values[("unmanaged-worker", "unmanaged")] == OTHER_LOAD_MIB
+        container_util_values = {
+            (attrs["container"], attrs["service"]): value
+            for attrs, value in by_name["gpu_proxy.container.utilization_pct"]
+        }
+        assert container_util_values[(llm.container, "llm")] == llm_util_pct
+        assert container_util_values[(ocr.container, "ocr")] == 0
+        assert container_util_values[("unmanaged-worker", "unmanaged")] == unmanaged_util_pct
+
+    @pytest.mark.parametrize(
+        "failure_mode",
+        ["out-of-range", "unsupported"],
+        ids=["out-of-range", "unsupported"],
+    )
+    async def test_proxy_omits_unknown_pstate_metric(
+        self,
+        failure_mode: str,
+        start_proxy: StartProxy,
+        target: UpstreamServer,
+        telemetry_backends: tuple[InMemorySpanExporter, InMemoryMetricReader],
+    ) -> None:
+        """GPU updates with an unknown or unsupported pstate omit the metric and clear dashboard text."""
+        _, reader = telemetry_backends
+        service = make_service("llm", target.url)
+        harness = await start_proxy(make_config([service], free_port()))
+        if failure_mode == "out-of-range":
+            harness.gpu.pstate = pynvml.NVML_PSTATE_UNKNOWN
+        else:
+            harness.gpu.unsupported_queries.add("nvmlDeviceGetPowerState")
+        harness.gpu.occupy({service.container: SMALL_LOAD_MIB})
+        await harness.wait_for_state("llm", "warm")
+
+        by_name = collect_metric_points(reader)
+        assert by_name["gpu_proxy.gpu.poll_failed"] == [({}, 0)]
+        assert "gpu_proxy.gpu.pstate" not in by_name
+        assert (await harness.dashboard())["gpu"]["pstate"] == ""
 
 
 _LLM_HISTORY = [{"role": "user", "content": "explain gravity"}]

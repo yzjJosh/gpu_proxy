@@ -68,7 +68,7 @@ class GPUStatus:
     temperature_c: int = 0
     gr_clock_mhz: int = 0
     mem_clock_mhz: int = 0
-    pstate: str = ""
+    pstate: Optional[int] = None
     containers: dict[str, ContainerVRAM] = field(default_factory=dict)
     last_updated: Optional[float] = None
     poll_failed: bool = True

@@ -1870,7 +1870,7 @@ def gpu_status_cold() -> GPUStatus:
         poll_failed=False,
         gr_clock_mhz=0,
         mem_clock_mhz=0,
-        pstate="",
+        pstate=None,
     )
 
 
@@ -1889,7 +1889,7 @@ def gpu_status_llamacpp_hot() -> GPUStatus:
         poll_failed=False,
         gr_clock_mhz=0,
         mem_clock_mhz=0,
-        pstate="",
+        pstate=None,
     )
 
 
@@ -1909,7 +1909,7 @@ def gpu_status_both_hot() -> GPUStatus:
         poll_failed=False,
         gr_clock_mhz=0,
         mem_clock_mhz=0,
-        pstate="",
+        pstate=None,
     )
 
 
@@ -1926,7 +1926,7 @@ def gpu_status_poll_failed() -> GPUStatus:
         poll_failed=True,
         gr_clock_mhz=0,
         mem_clock_mhz=0,
-        pstate="",
+        pstate=None,
     )
 
 

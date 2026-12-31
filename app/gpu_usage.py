@@ -37,7 +37,7 @@ class GpuStats:
     power_limit_w: float
     gr_clock_mhz: int
     mem_clock_mhz: int
-    pstate: str
+    pstate: Optional[int]
     temperature_c: int
 
 
@@ -195,12 +195,30 @@ def _read_device(
         mem_clock_mhz=_read_optional(
             lambda: pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_MEM)
         ),
-        pstate=f"P{_read_optional(lambda: pynvml.nvmlDeviceGetPowerState(handle))}",
+        pstate=_read_pstate(handle),
         temperature_c=_read_optional(
             lambda: pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
         ),
     )
     return stats, processes
+
+
+def _read_pstate(handle: pynvml.c_nvmlDevice_t) -> Optional[int]:
+    """Read the GPU performance state number.
+
+    Args:
+        handle: The GPU to read.
+
+    Returns:
+        A state number from 0 to 15, or None if missing or unknown.
+    """
+    try:
+        level = pynvml.nvmlDeviceGetPowerState(handle)
+    except pynvml.NVMLError:
+        return None
+    if not pynvml.NVML_PSTATE_0 <= level <= pynvml.NVML_PSTATE_15:
+        return None
+    return level
 
 
 def _read_optional(query: Callable[[], int]) -> int:

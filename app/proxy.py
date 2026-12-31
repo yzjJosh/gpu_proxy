@@ -356,10 +356,13 @@ class GpuPriorityProxy:
             if service.external or not service.container or service.container in seen_containers:
                 continue
             seen_containers.add(service.container)
-            vram_mib = gpu.containers.get(service.container, ContainerVRAM()).vram_mib
+            container_vram = gpu.containers.get(service.container, ContainerVRAM())
             local_containers.append(
                 ContainerMetricSnapshot(
-                    container=service.container, service=name, vram_mib=vram_mib
+                    container=service.container,
+                    service=name,
+                    vram_mib=container_vram.vram_mib,
+                    gpu_util_pct=container_vram.gpu_util_pct,
                 )
             )
         for container_name, container_vram in gpu.containers.items():
@@ -369,6 +372,7 @@ class GpuPriorityProxy:
                         container=container_name,
                         service=_UNMANAGED_CONTAINER_SERVICE,
                         vram_mib=container_vram.vram_mib,
+                        gpu_util_pct=container_vram.gpu_util_pct,
                     )
                 )
         return tuple(local_containers)
@@ -396,6 +400,7 @@ class GpuPriorityProxy:
             services=self._build_service_snapshots(),
             wait_queue_depth=len(wait_entries),
             wait_queue_waiters=sum(entry.waiters for entry in wait_entries),
+            pstate=gpu.pstate,
         )
         update_metrics_snapshot(snapshot)
 
@@ -2137,7 +2142,11 @@ class GpuPriorityProxy:
                 "temperature_c": self.gpu_status.temperature_c,
                 "gr_clock_mhz": self.gpu_status.gr_clock_mhz,
                 "mem_clock_mhz": self.gpu_status.mem_clock_mhz,
-                "pstate": self.gpu_status.pstate,
+                "pstate": (
+                    f"P{self.gpu_status.pstate}"
+                    if self.gpu_status.pstate is not None
+                    else ""
+                ),
                 "containers": containers_data,
             },
             "services": services_data,
